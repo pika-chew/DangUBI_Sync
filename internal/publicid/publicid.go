@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // PublicID는 차량의 공개 ID와 그 값을 만든 HMAC 키 버전이다.
@@ -82,41 +81,37 @@ func (s *Service) Issue(ctx context.Context, q Querier, vehicleID string) (Publi
 	}
 	candidate := PublicID{Value: Encode(mac), KeyVersion: version}
 
-	// vehicle_id 충돌(다른 호출이 먼저 저장)은 저장된 값을 정본으로 쓰기 위해 무시하고 다시 읽는다.
-	// public_id 충돌은 ON CONFLICT 대상이 아니므로 unique_violation 오류로 올라온다.
+	// 충돌 대상을 지정하지 않아 vehicle_id·public_id 어느 UNIQUE에 걸려도 오류 없이 넘어간다.
+	// (대상을 vehicle_id로만 지정하면, 같은 차량을 동시에 요청해 같은 값을 넣을 때 public_id 쪽에서
+	// unique_violation이 먼저 나서 트랜잭션이 깨진다.) 넘어갔으면 이 차량의 행을 다시 읽어 판단한다.
 	var stored PublicID
 	err = q.QueryRow(ctx, `
 		INSERT INTO vehicle_public_id (vehicle_id, public_id, key_version, created_at)
 		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (vehicle_id) DO NOTHING
+		ON CONFLICT DO NOTHING
 		RETURNING public_id, key_version`,
 		vehicleID, candidate.Value, candidate.KeyVersion, s.now(),
 	).Scan(&stored.Value, &stored.KeyVersion)
-	switch {
-	case err == nil:
+	if err == nil {
 		return stored, nil
-	case errors.Is(err, pgx.ErrNoRows):
-		id, found, err := s.Find(ctx, q, vehicleID)
-		if err != nil {
-			return PublicID{}, err
-		}
-		if !found {
-			return PublicID{}, errors.New("issue public id: row vanished after conflict")
-		}
-		return id, nil
-	case isUniqueViolation(err, "uk_vehicle_public_id_public_id"):
-		return PublicID{}, fmt.Errorf("issue public id: %w", ErrCollision)
-	default:
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return PublicID{}, fmt.Errorf("issue public id: store: %w", err)
 	}
+
+	// 다른 호출이 이 차량을 먼저 저장했으면 그 값이 정본이다.
+	id, found, err := s.Find(ctx, q, vehicleID)
+	if err != nil {
+		return PublicID{}, err
+	}
+	if found {
+		return id, nil
+	}
+	// 이 차량의 행이 없는데 넣지 못했다면, 다른 차량이 같은 public_id를 이미 쓰고 있다.
+	return PublicID{}, fmt.Errorf("issue public id: %w", ErrCollision)
 }
 
 // Encode는 HMAC 바이트를 공개 ID 문자열로 바꾼다. URL·DynamoDB 키에 그대로 쓸 수 있는 base64url(패딩 없음)이다.
 func Encode(mac []byte) string {
 	return base64.RawURLEncoding.EncodeToString(mac)
-}
-
-func isUniqueViolation(err error, constraint string) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == constraint
 }
