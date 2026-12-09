@@ -22,6 +22,7 @@ import (
 	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
 	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
 	"github.com/pika-chew/DangUBI_Sync/internal/vault"
+	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
 )
 
 func main() {
@@ -62,12 +63,11 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 	if err != nil {
 		return fmt.Errorf("vault: %w", err)
 	}
-	// 차량 연결(VEHICLE_LINK_REQUESTED 처리)에서 쓴다.
-	_ = publicid.NewService(vaultClient)
+	linker := vehiclelink.NewLinker(publicid.NewService(vaultClient), cfg.MaxVehiclesPerUser)
 
 	consumer := userevent.NewConsumer(
 		awsclient.SQS(cfg.AWS), cfg.UserEventsQueueURL,
-		userevent.NewProcessor(pool), logger.With("component", "user-events"), reg)
+		userevent.NewProcessor(pool, linker), logger.With("component", "user-events"), reg)
 
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {

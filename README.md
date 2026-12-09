@@ -157,6 +157,8 @@ SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 
 | `USER_CREATED` | Cognito Post Confirmation 트리거 Lambda | `app_user` 생성(이미 있으면 유지) | `PROCESSED` |
 | `VEHICLE_LINK_REQUESTED` | 차량 등록 API Lambda | `app_user`가 없으면 생성, 미연결 차량 1대 선택 → 공개 ID 발급 → `vehicle_link`·outbox `VEHICLE_LINKED` 기록 | `PROCESSED`, 또는 `LINK_FAILED` + `NO_AVAILABLE_VEHICLE` / `VEHICLE_LIMIT_EXCEEDED` |
 
+차량은 자동 배정한다. 후보는 `trip`에 주행 기록이 있고 아직 연결되지 않은 차량이며, trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 고른다. 연결은 트랜잭션 advisory lock으로 한 번에 하나씩 처리해 같은 차량이 두 사용자에게 가거나 상한을 넘지 않게 한다. outbox `VEHICLE_LINKED`의 `payload`는 아래 사용자–차량 연결 항목 JSON이다.
+
 차량 등록 API는 앱이 보내는 `Idempotency-Key`를 `eventId`로 쓴다. 버튼을 여러 번 눌러도 차량이 한 번만 연결된다.
 
 | 경우 | 메시지 처리 |
@@ -257,6 +259,7 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 | `VAULT_TRANSIT_MOUNT` | ConfigMap | | `transit` | Transit 엔진 마운트 |
 | `VAULT_TRANSIT_KEY` | ConfigMap | | `vehicle-public-id` | 공개 ID HMAC 키 |
 | `SYNC_USER_EVENTS_QUEUE_URL` | ConfigMap | O | | `user-events.fifo` 큐 URL(`.fifo`로 끝나야 함) |
+| `SYNC_MAX_VEHICLES_PER_USER` | ConfigMap | | `3` | 사용자당 연결 차량 상한 |
 | `AWS_REGION` | ConfigMap | O | | 예: `ap-northeast-2` |
 | `AWS_ACCESS_KEY_ID` | Vault | O | | Sync IAM 사용자 액세스 키 |
 | `AWS_SECRET_ACCESS_KEY` | Vault | O | | Sync IAM 사용자 시크릿 키 |
@@ -288,7 +291,7 @@ scripts/test-integration.sh         # PostgreSQL 18 컨테이너를 띄워 통�
 ## 아직 결정할 사항
 
 1. ~~**사용자당 차량 수**~~ — 결정: 여러 대, 사용자당 상한 3대(설정값).
-2. **차량 후보:** 프라이빗 `trip`에 데이터가 있는 가명 VIN 중 미연결 차량을 고를지, 시뮬레이터 차량 목록을 기준으로 할지.
+2. ~~**차량 후보**~~ — 결정: 자동 배정. `trip`에 주행 기록이 있는 미연결 가명 VIN 중 trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 연결한다. 시연 준비용으로 개발자가 특정 차량을 특정 사용자에게 연결하는 관리 명령을 둔다.
 3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않고, 통합 테스트용 사본만 둔다.
 4. **개별 이벤트 조회 계약:** DynamoDB 이벤트 항목의 정확한 `sk`, 조회 기간, 페이지 크기와 정렬 순서.
 5. **과속 구간 경계:** 연속 과속 microtrip 사이의 허용 간격과 `ended_at` 표시 규칙. 점수용 과속거리 합계와의 일치 여부는 반드시 검증한다.

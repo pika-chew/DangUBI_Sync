@@ -152,7 +152,7 @@ func newConsumerMetrics(reg prometheus.Registerer) *consumerMetrics {
 	m := &consumerMetrics{
 		outcomes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "dangubi_sync_user_events_total",
-			Help: "User events by outcome: processed, duplicate, retry, malformed, deferred.",
+			Help: "User events by outcome: processed, link_failed, duplicate, retry, malformed, deferred.",
 		}, []string{"outcome"}),
 		receiveErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "dangubi_sync_user_events_receive_errors_total",

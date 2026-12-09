@@ -40,6 +40,7 @@ const (
 	envAWSRegion          = "AWS_REGION"
 	envSQSEndpoint        = "AWS_ENDPOINT_URL_SQS"
 	envUserEventsQueueURL = "SYNC_USER_EVENTS_QUEUE_URL"
+	envMaxVehiclesPerUser = "SYNC_MAX_VEHICLES_PER_USER"
 	// Vault 비밀값 (ubi/sync/aws)
 	envAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	envAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
@@ -47,6 +48,7 @@ const (
 	defaultHTTPAddr        = ":8080"
 	defaultShutdownTimeout = 10 * time.Second
 	defaultDBMaxConns      = 4
+	defaultMaxVehicles     = 3
 
 	defaultVaultAuthMount    = "kubernetes"
 	defaultVaultRole         = "dangubi-sync"
@@ -67,6 +69,8 @@ type Config struct {
 	AWS             AWS
 	// UserEventsQueueURL은 user-events.fifo 큐 주소다.
 	UserEventsQueueURL string
+	// MaxVehiclesPerUser는 사용자당 연결할 수 있는 차량 수 상한이다.
+	MaxVehiclesPerUser int
 }
 
 // AWS는 AWS 접속 설정이다. 액세스 키는 GitOps가 Vault ubi/sync/aws에서 주입한다.
@@ -121,10 +125,11 @@ func (s Secret) MarshalText() ([]byte, error) { return []byte(redacted), nil }
 // 오류 메시지에는 비밀값을 넣지 않는다.
 func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		HTTPAddr:        defaultHTTPAddr,
-		ShutdownTimeout: defaultShutdownTimeout,
-		LogLevel:        slog.LevelInfo,
-		DB:              DB{MaxConns: defaultDBMaxConns},
+		HTTPAddr:           defaultHTTPAddr,
+		ShutdownTimeout:    defaultShutdownTimeout,
+		LogLevel:           slog.LevelInfo,
+		DB:                 DB{MaxConns: defaultDBMaxConns},
+		MaxVehiclesPerUser: defaultMaxVehicles,
 		Vault: Vault{
 			AuthMount:    defaultVaultAuthMount,
 			Role:         defaultVaultRole,
@@ -225,6 +230,15 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, fmt.Errorf("%s: must be a FIFO queue URL (ending in .fifo)", envUserEventsQueueURL))
 	} else {
 		cfg.UserEventsQueueURL = v
+	}
+
+	if v := get(envMaxVehiclesPerUser); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			errs = append(errs, fmt.Errorf("%s: must be a positive integer, got %q", envMaxVehiclesPerUser, v))
+		} else {
+			cfg.MaxVehiclesPerUser = n
+		}
 	}
 
 	if len(errs) > 0 {

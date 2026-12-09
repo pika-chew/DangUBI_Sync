@@ -243,3 +243,19 @@ func TestLoad_큐_주소는_FIFO여야_한다(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestLoad_사용자당_차량_상한은_기본_3이고_바꿀_수_있다(t *testing.T) {
+	cfg, err := Load(validEnv(nil))
+	if err != nil || cfg.MaxVehiclesPerUser != 3 {
+		t.Fatalf("default = %d, %v", cfg.MaxVehiclesPerUser, err)
+	}
+	cfg, err = Load(validEnv(map[string]string{"SYNC_MAX_VEHICLES_PER_USER": "5"}))
+	if err != nil || cfg.MaxVehiclesPerUser != 5 {
+		t.Fatalf("override = %d, %v", cfg.MaxVehiclesPerUser, err)
+	}
+	for _, v := range []string{"0", "-1", "abc"} {
+		if _, err := Load(validEnv(map[string]string{"SYNC_MAX_VEHICLES_PER_USER": v})); err == nil {
+			t.Errorf("%s: expected error", v)
+		}
+	}
+}
