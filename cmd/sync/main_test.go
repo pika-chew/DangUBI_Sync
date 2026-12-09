@@ -117,3 +117,15 @@ func TestRun_설정이_잘못되면_시작하지_않는다(t *testing.T) {
 		t.Fatalf("err = %v, want load config error", err)
 	}
 }
+
+func TestRunAdmin_인자가_잘못되면_설정을_읽기_전에_사용법을_보여준다(t *testing.T) {
+	var out, logs bytes.Buffer
+	// 환경변수가 하나도 없어도 사용법 오류가 먼저 나야 한다.
+	err := runAdmin(context.Background(), []string{"link", "--sub", "not-uuid"}, func(string) string { return "" }, &out, &logs)
+	if err == nil || strings.Contains(err.Error(), "load config") {
+		t.Fatalf("err = %v, want usage error", err)
+	}
+	if !strings.Contains(logs.String(), "usage:") {
+		t.Errorf("usage not shown: %s", logs.String())
+	}
+}

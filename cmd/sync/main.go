@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/pika-chew/DangUBI_Sync/internal/admin"
 	"github.com/pika-chew/DangUBI_Sync/internal/awsclient"
 	"github.com/pika-chew/DangUBI_Sync/internal/config"
 	"github.com/pika-chew/DangUBI_Sync/internal/health"
@@ -29,10 +30,52 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, os.Getenv, os.Stderr); err != nil {
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "admin" {
+		err = runAdmin(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr)
+	} else {
+		err = run(ctx, os.Getenv, os.Stderr)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "dangubi-sync: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// runAdmin은 시연 준비용 관리 명령을 실행한다. 헬스 서버와 SQS 컨슈머는 띄우지 않고
+// 파드에 주입된 DB 계정과 Vault 로그인만 쓴다. 감사 로그는 logOut(표준 오류)에 JSON으로 남긴다.
+func runAdmin(ctx context.Context, args []string, getenv func(string) string, out, logOut io.Writer) error {
+	cmd, err := admin.Parse(args)
+	if err != nil {
+		fmt.Fprint(logOut, admin.Usage)
+		return err
+	}
+
+	cfg, err := config.Load(getenv)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	logger := slog.New(slog.NewJSONHandler(logOut, &slog.HandlerOptions{Level: cfg.LogLevel})).
+		With("component", "admin", "command", cmd.Name)
+
+	pool, err := postgres.NewPool(ctx, cfg.DB)
+	if err != nil {
+		return fmt.Errorf("postgres: %w", err)
+	}
+	defer pool.Close()
+
+	vaultClient, err := vault.New(cfg.Vault)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+
+	r := &admin.Runner{
+		DB:     pool,
+		Linker: vehiclelink.NewLinker(publicid.NewService(vaultClient), cfg.MaxVehiclesPerUser),
+		Out:    out,
+		Logger: logger,
+	}
+	return r.Run(ctx, cmd)
 }
 
 // run은 ctx가 끝날 때까지 서비스를 실행하고, 정상 종료하면 nil을 돌려준다.

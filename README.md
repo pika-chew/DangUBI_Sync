@@ -279,6 +279,22 @@ Vault 토큰은 메모리에만 두고 수명의 75%가 지나면 다시 로그�
 
 HTTP 엔드포인트: `/healthz`는 프로세스가 응답하면 200(liveness), `/readyz`는 PostgreSQL Ping이 성공하면 200·실패하면 503(readiness), `/metrics`는 Prometheus 메트릭이다. DB가 내려가도 프로세스는 종료되지 않고 준비 상태만 실패한다.
 
+## 시연 준비용 관리 명령
+
+개발자가 특정 차량을 특정 사용자에게 미리 연결할 때 쓴다. Sync 파드 안에서 실행하며, 파드에 주입된 DB 계정과 Vault 로그인을 그대로 쓴다. 헬스 서버와 SQS 컨슈머는 띄우지 않는다.
+
+```sh
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin candidates [--limit N]
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin links --sub <sub>
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin link --sub <sub> --vehicle <VIN>
+```
+
+- `candidates`: 연결되지 않은 차량과 trip 수, 마지막 trip 시각. 자동 배정은 이 목록의 위에서부터 고른다.
+- `links`: 사용자에게 연결된 차량(가명 VIN, 공개 ID, 키 버전, 연결 시각).
+- `link`: 지정한 차량을 연결한다. 자동 배정과 같은 경로라 상한, 재배정 금지, 공개 ID 발급, outbox `VEHICLE_LINKED` 기록이 똑같이 적용된다. 규칙에 걸리면 `VEHICLE_ALREADY_LINKED` / `VEHICLE_NOT_FOUND` / `VEHICLE_LIMIT_EXCEEDED`로 실패하고 아무것도 남기지 않는다. 결과는 감사 로그(표준 오류, JSON)에 남는다.
+
+**연결은 되돌릴 수 없다.** 해제 명령은 두지 않는다. 시연을 다시 하려면 새 계정을 쓴다. 출력에 가명 VIN이 나오지만 프라이빗 쪽 정보이며 AWS로 나가는 데이터에는 들어가지 않는다.
+
 ## 개발과 테스트
 
 ```sh
