@@ -260,7 +260,23 @@ Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`)
 - Deployment 1개, `Recreate` 전략. 헬스·Prometheus 메트릭은 `net/http`로 제공한다.
 - 미발행 행 수, 가장 오래된 PENDING 행 나이, FAILED 수, 남은 차량 후보 수를 관측한다. CloudWatch heartbeat로 프라이빗 전체 장애를 AWS에서 감지한다.
 - Cognito 사용자 목록과 `app_user`를 주기적으로 대조한다. 탈퇴 기능이 없으므로 목록에서 사라진 계정의 자동 삭제 정책은 이번 범위에 넣지 않는다.
-- 파드 강제 종료, AWS 연결 차단, 릴레이 동시 실행, DynamoDB 재구축을 장애 검증 시나리오로 둔다.
+- 파드 강제 종료, AWS 연결 차단, 릴레이 동시 실행, DynamoDB 재구축을 장애 검증 시나리오로 둔다. 모두 통합 테스트(`internal/publish/failure_integration_test.go`)로 검증한다.
+
+| 시나리오 | 기대 동작 |
+| --- | --- |
+| 처리 도중 파드 강제 종료 | 트랜잭션이 되돌려져 행은 `PENDING`(시도 횟수 그대로). 일부 항목이 이미 써졌어도 다음 실행이 같은 결과를 만든다 |
+| AWS 연결 차단 | 모든 행이 `PENDING`으로 재시도 대기. 10번(약 40분) 안에 복구되면 그대로 발행된다. 더 길면 `FAILED`가 되므로 아래처럼 되돌린다 |
+| 릴레이 동시 실행 | 행마다 한 번만 처리하고, 처리 순서가 섞여도 최신 점수는 `reportId`가 가장 큰 리포트다 |
+| DynamoDB 재구축 | 아래 절차로 이전과 같은 항목이 다시 만들어진다 |
+
+DynamoDB 재구축(테이블을 비웠거나 새로 만든 경우): 연결 이벤트를 다시 처리하면 연결 항목과 함께 차량별 과거 리포트·이벤트가 모두 채워진다.
+
+```sql
+UPDATE outbox SET status = 'PENDING', attempt_count = 0, next_attempt_at = NULL, last_error = NULL, published_at = NULL
+WHERE event_type = 'VEHICLE_LINKED';
+```
+
+장애로 `FAILED`가 된 행을 다시 보낼 때는 같은 `UPDATE`를 `WHERE status = 'FAILED'`로 실행한다. Sync는 행을 스스로 되돌리지 않으므로 원인을 고친 뒤 운영자가 직접 실행한다.
 - 기술 기반은 Go, `pgx/v5`, AWS SDK for Go v2, Prometheus client, Collector와 같은 멀티 스테이지 `scratch` 이미지와 `USER 65532`다.
 
 ## 실행 설정

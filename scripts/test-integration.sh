@@ -4,6 +4,7 @@
 #
 # 사용: scripts/test-integration.sh [go test 추가 인자...]
 #   예: scripts/test-integration.sh -run TestNewPool ./internal/postgres/...
+#   반복 실행: COUNT=10 scripts/test-integration.sh -run TestFailure ./internal/publish/...
 set -euo pipefail
 
 PG_IMAGE="${PG_IMAGE:-postgres:18-alpine}"
@@ -43,4 +44,4 @@ export SYNC_TEST_DYNAMODB_ENDPOINT="http://127.0.0.1:${DDB_PORT}"
 if [[ $# -eq 0 ]]; then
   set -- ./...
 fi
-go test -tags integration -race -count=1 "$@"
+go test -tags integration -race -count="${COUNT:-1}" "$@"
