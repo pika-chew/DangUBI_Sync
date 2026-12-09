@@ -1,7 +1,7 @@
 // Package publish는 outbox 이벤트 종류별 처리기다. PostgreSQL에서 값을 읽어 DynamoDB 조회 항목으로 쓴다.
 //
 // 연결 전 차량의 리포트·이벤트는 SKIPPED로 넘기고, 차량이 처음 연결될 때 VEHICLE_LINKED 처리기가
-// 그 차량의 과거 리포트·이벤트를 모두 채운다. 쓰기는 모두 조건부라 같은 항목을 여러 번 써도 결과가 같다.
+// 그 차량의 과거 리포트·이벤트를 모두 채운다. 같은 항목을 여러 번 써도 결과가 같다(querymodel.Writer 참고).
 package publish
 
 import (
@@ -28,8 +28,8 @@ const skipNotLinked = "vehicle not linked to a user yet; backfilled on first lin
 type Store interface {
 	PutLink(ctx context.Context, item querymodel.LinkItem) error
 	PutLatestScore(ctx context.Context, item querymodel.LatestScoreItem) error
-	PutReport(ctx context.Context, item querymodel.ReportItem) error
-	PutEvent(ctx context.Context, item querymodel.EventItem) error
+	PutReports(ctx context.Context, items []querymodel.ReportItem) error
+	PutEvents(ctx context.Context, items []querymodel.EventItem) error
 }
 
 // Handlers는 outbox 처리기 묶음이다.
@@ -81,7 +81,7 @@ func (h *Handlers) scoreReported(ctx context.Context, tx pgx.Tx, row outbox.Row)
 	if !linked {
 		return outbox.Skipped(skipNotLinked), nil
 	}
-	if err := h.store.PutReport(ctx, querymodel.NewReportItem(publicID, report)); err != nil {
+	if err := h.store.PutReports(ctx, []querymodel.ReportItem{querymodel.NewReportItem(publicID, report)}); err != nil {
 		return outbox.Result{}, err
 	}
 	if err := h.store.PutLatestScore(ctx, querymodel.NewLatestScoreItem(publicID, report)); err != nil {
@@ -108,25 +108,25 @@ func (h *Handlers) tripEventsRecorded(ctx context.Context, tx pgx.Tx, row outbox
 	if err != nil {
 		return outbox.Result{}, err
 	}
-	for _, e := range events {
-		if err := h.store.PutEvent(ctx, querymodel.NewEventItem(publicID, e)); err != nil {
-			return outbox.Result{}, err
-		}
+	if err := h.store.PutEvents(ctx, eventItems(publicID, events)); err != nil {
+		return outbox.Result{}, err
 	}
 	return outbox.Published(), nil
 }
 
 // backfill은 차량의 모든 리포트(이력 + 최신 점수)와 개별 이벤트를 쓴다.
-// 연결 전에 SKIPPED로 넘긴 항목을 채우는 용도이며, 이미 쓴 항목은 조건부 쓰기로 건너뛴다.
+// 연결 전에 SKIPPED로 넘긴 항목을 채우는 용도다. 이미 쓴 항목은 같은 값으로 다시 쓴다.
 func (h *Handlers) backfill(ctx context.Context, q querymodel.Querier, vehicleID, publicID string) error {
 	reports, err := querymodel.ReportsForVehicle(ctx, q, vehicleID)
 	if err != nil {
 		return err
 	}
-	for _, r := range reports {
-		if err := h.store.PutReport(ctx, querymodel.NewReportItem(publicID, r)); err != nil {
-			return err
-		}
+	items := make([]querymodel.ReportItem, len(reports))
+	for i, r := range reports {
+		items[i] = querymodel.NewReportItem(publicID, r)
+	}
+	if err := h.store.PutReports(ctx, items); err != nil {
+		return err
 	}
 	if len(reports) > 0 {
 		// id 순서로 읽었으므로 마지막이 최신이다.
@@ -139,12 +139,15 @@ func (h *Handlers) backfill(ctx context.Context, q querymodel.Querier, vehicleID
 	if err != nil {
 		return err
 	}
-	for _, e := range events {
-		if err := h.store.PutEvent(ctx, querymodel.NewEventItem(publicID, e)); err != nil {
-			return err
-		}
+	return h.store.PutEvents(ctx, eventItems(publicID, events))
+}
+
+func eventItems(publicID string, events []querymodel.Event) []querymodel.EventItem {
+	items := make([]querymodel.EventItem, len(events))
+	for i, e := range events {
+		items[i] = querymodel.NewEventItem(publicID, e)
 	}
-	return nil
+	return items
 }
 
 // classify는 다시 해도 같은 오류(가리키는 행이 없음)를 영구 오류로 표시한다.

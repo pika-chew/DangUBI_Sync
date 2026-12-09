@@ -61,16 +61,16 @@ func (e *env) countStatus(status string) int {
 	return n
 }
 
-// killingStore는 첫 PutEvent 때 릴레이의 DB 연결을 끊는다. 파드가 처리 도중 죽은 것과 같다.
+// killingStore는 첫 PutEvents 때 릴레이의 DB 연결을 끊는다. 파드가 처리 도중 죽은 것과 같다.
 type killingStore struct {
 	publish.Store
 	once sync.Once
 	kill func()
 }
 
-func (k *killingStore) PutEvent(ctx context.Context, item querymodel.EventItem) error {
+func (k *killingStore) PutEvents(ctx context.Context, items []querymodel.EventItem) error {
 	k.once.Do(k.kill)
-	return k.Store.PutEvent(ctx, item)
+	return k.Store.PutEvents(ctx, items)
 }
 
 func TestFailure_처리_도중_파드가_죽어도_행은_PENDING으로_남고_다음_실행이_같은_결과를_만든다(t *testing.T) {
@@ -242,4 +242,40 @@ func TestFailure_DynamoDB를_비워도_VEHICLE_LINKED를_다시_돌리면_같은
 	if !reflect.DeepEqual(before, after) {
 		t.Errorf("rebuilt items differ\nbefore: %v\nafter:  %v", before, after)
 	}
+}
+
+func TestFailure_기록이_많은_차량도_첫_연결_채우기를_한번에_끝낸다(t *testing.T) {
+	e := newEnv(t)
+	const n = 5000
+	tripID, _ := e.trip(vin)
+	ctx := context.Background()
+	// 이벤트마다 다른 microtrip이 필요하다(uk_driving_event_trip_id_event_type_first_microtrip_id).
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO trip_microtrip (trip_id, idempotency_key, collected_at, created_at, updated_at)
+		SELECT $1, 'bulk-' || g, $2::timestamp + g * interval '1 second', $2, $2 FROM generate_series(1, $3) g`, tripID, t0, n); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(ctx, `
+		INSERT INTO driving_event (trip_id, vehicle_id, event_type, first_microtrip_id, started_at, ended_at, overspeed_km, created_at)
+		SELECT $1, $2, 'ACCEL', m.id, m.collected_at, m.collected_at, 0, $3
+		FROM trip_microtrip m WHERE m.trip_id = $1 AND m.idempotency_key LIKE 'bulk-%'`, tripID, vin, t0); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 30 {
+		e.report(vin, fmt.Sprintf("2026-10-%02d", i+1), ptr(float64(50+i)), 1000)
+	}
+	_, linkRow := e.link(sub, vin, pid)
+
+	started := time.Now()
+	handled, err := e.relay.ProcessOne(ctx)
+	if err != nil || !handled {
+		t.Fatalf("ProcessOne = %v, %v", handled, err)
+	}
+	if st, attempts, lastErr := e.status(linkRow); st != "PUBLISHED" || attempts != 1 { // 첫 시도에 끝남
+		t.Fatalf("status = %s attempts = %d (%v)", st, attempts, lastErr)
+	}
+	if got, want := len(e.keys()), 1+1+30+n; got != want {
+		t.Errorf("items = %d, want %d", got, want)
+	}
+	t.Logf("backfilled %d items in %s", 1+1+30+n, time.Since(started))
 }

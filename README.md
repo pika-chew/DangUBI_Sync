@@ -218,7 +218,7 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 
 보내지 않는 값: `recentScores`, `window_segment_count`, 가명 VIN.
 
-**날짜별 리포트 이력**은 최신 점수에서 `penalty`·`scoreChange`를 뺀 `reportId`, `publicId`, `reportDate`, `score`, `today`, `window`이다. 같은 키가 없을 때만 쓴다. 날짜별 점수 추이는 이 항목들의 `reportDate`·`score`로 만든다.
+**날짜별 리포트 이력**은 최신 점수에서 `penalty`·`scoreChange`를 뺀 `reportId`, `publicId`, `reportDate`, `score`, `today`, `window`이다. DB 값으로 덮어쓴다(CronJob이 리포트 행을 고쳐 다시 발행하면 최신 값으로 맞춰진다). 날짜별 점수 추이는 이 항목들의 `reportDate`·`score`로 만든다.
 
 **개별 운전 이벤트**
 
@@ -226,11 +226,11 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 { "eventId": 98765, "publicId": "3q2-7w8K…", "type": "OVERSPEED", "startedAt": "2026-12-09T09:12:03.000Z", "endedAt": "2026-12-09T09:12:41.000Z", "overspeedKm": 0.6 }
 ```
 
-`driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. `sk`의 `startedAt`은 UTC 밀리초 형식(`2026-12-09T09:12:03.000Z`)이라 문자열 정렬이 시각 순서와 같고, 같은 시각이면 `eventId` 순이다. 기간 조회는 `sk BETWEEN EVENT#<시작> AND EVENT#<끝>~`처럼 범위로 한다. 같은 키가 없을 때만 쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
+`driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. `sk`의 `startedAt`은 UTC 밀리초 형식(`2026-12-09T09:12:03.000Z`)이라 문자열 정렬이 시각 순서와 같고, 같은 시각이면 `eventId` 순이다. 기간 조회는 `sk BETWEEN EVENT#<시작> AND EVENT#<끝>~`처럼 범위로 한다. DB 값으로 덮어쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
 
-항목 값은 outbox payload가 아니라 PostgreSQL에서 다시 읽어 만든다. 조건에 걸려 쓰지 않은 경우(이미 같거나 더 새 값이 있음)는 성공으로 본다. 그래서 같은 outbox 행을 여러 번 처리해도, DynamoDB를 비우고 다시 채워도 결과가 같다.
+항목 값은 outbox payload가 아니라 PostgreSQL에서 다시 읽어 만든다. 연결과 최신 점수는 조건부로 쓰고, 조건에 걸려 쓰지 않은 경우(이미 같거나 더 새 값이 있음)는 성공으로 본다. 리포트 이력과 개별 이벤트는 25개씩 묶어(`BatchWriteItem`) 덮어쓴다. 키마다 값이 DB 행 하나로 정해지므로, 같은 outbox 행을 여러 번 처리해도, DynamoDB를 비우고 다시 채워도 결과가 같다. DynamoDB가 처리하지 못하고 돌려준 항목(처리량 초과 등)은 잠시 뒤 다시 보낸다.
 
-**첫 연결 때 채우기**: `VEHICLE_LINKED`를 처리할 때 연결 항목을 쓴 뒤 그 차량의 모든 리포트(이력, 그중 `reportId`가 가장 큰 것을 최신 점수로)와 모든 개별 이벤트를 쓴다. 연결 전 차량의 리포트·이벤트 outbox 행은 `SKIPPED`로 넘기므로, 연결 전 기록은 이 단계에서만 나간다.
+**첫 연결 때 채우기**: `VEHICLE_LINKED`를 처리할 때 연결 항목을 쓴 뒤 그 차량의 모든 리포트(이력, 그중 `reportId`가 가장 큰 것을 최신 점수로)와 모든 개별 이벤트를 쓴다. 묶어 쓰고 묶음 4개를 동시에 보내므로 기록이 수천 건인 차량도 처리 한도(60초) 안에 끝난다. 연결 전 차량의 리포트·이벤트 outbox 행은 `SKIPPED`로 넘기므로, 연결 전 기록은 이 단계에서만 나간다.
 
 ### outbox 릴레이
 
@@ -253,7 +253,7 @@ Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`)
 
 처리기의 DB 쓰기는 savepoint 안에서 하므로, 처리가 실패하면 그 쓰기만 되돌리고 재시도 상태는 남긴다.
 
-종료 신호를 받으면 잡고 있던 행을 마저 처리한 뒤 멈춘다. 그 전에 파드가 강제 종료되면 트랜잭션이 되돌려져 행은 `PENDING`으로 남고, 다음 실행에서 다시 처리한다. 쓰기가 모두 조건부라 일부 항목을 이미 썼어도 결과가 같다.
+종료 신호를 받으면 잡고 있던 행을 마저 처리한 뒤 멈춘다. 그 전에 파드가 강제 종료되면 트랜잭션이 되돌려져 행은 `PENDING`으로 남고, 다음 실행에서 다시 처리한다. 일부 항목을 이미 썼어도 다시 쓰면 결과가 같다.
 
 현재 Infra의 DynamoDB는 `public_id` 단일 키이므로 이 모델의 `pk`/`sk` 구조, 조회 Lambda, IAM 읽기 권한은 함께 변경해야 한다. `user-events.fifo`·DLQ, 가입 트리거 Lambda, 차량 등록 API도 Infra에 아직 없다.
 
@@ -320,7 +320,7 @@ WHERE event_type = 'VEHICLE_LINKED';
 GitOps·Vault에 필요한 준비:
 
 - **DB 계정**: Sync 전용 PostgreSQL 계정을 만들고 Vault `ubi/sync/postgresql`(`username`, `password`)에 둔다. 권한은 점수·이벤트·`trip`·`outbox` 읽기, `outbox` 상태·재시도 컬럼 갱신, Sync 전용 테이블 4개 읽기·쓰기만 준다. 삭제·DDL 권한은 주지 않는다.
-- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`, heartbeat를 켤 때 `cloudwatch:PutMetricData`(조건 `cloudwatch:namespace` = 설정한 네임스페이스), 사용자 대조를 켤 때 해당 사용자 풀의 `cognito-idp:ListUsers`이다.
+- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`, `dynamodb:BatchWriteItem`, heartbeat를 켤 때 `cloudwatch:PutMetricData`(조건 `cloudwatch:namespace` = 설정한 네임스페이스), 사용자 대조를 켤 때 해당 사용자 풀의 `cognito-idp:ListUsers`이다.
 - **Vault 로그인**: Sync는 정적 Vault 토큰 없이 파드 ServiceAccount로 로그인한다. ESO와 같은 방식이다.
   - ServiceAccount `dangubi-sync`와, 그 토큰을 `audience: vault`로 `VAULT_K8S_TOKEN_FILE`에 마운트하는 projected volume
   - Vault 역할 `auth/kubernetes/role/dangubi-sync`: `bound_service_account_names=dangubi-sync`, `bound_service_account_namespaces=dangubi`, `audience=vault`, 정책 `dangubi-sync-transit`

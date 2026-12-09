@@ -91,25 +91,26 @@ func TestPutLink_version이_클_때만_덮어쓴다(t *testing.T) {
 	}
 }
 
-func TestPutReport와_PutEvent_한번_쓴_항목은_바꾸지_않는다(t *testing.T) {
+func TestPutReports와_PutEvents_DB_값으로_덮어쓴다(t *testing.T) {
 	ctx := context.Background()
 	w, get := newWriter(t)
 
-	if err := w.PutReport(ctx, querymodel.NewReportItem("pid", report(3, 70))); err != nil {
+	if err := w.PutReports(ctx, []querymodel.ReportItem{querymodel.NewReportItem("pid", report(3, 70))}); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.PutReport(ctx, querymodel.NewReportItem("pid", report(3, 1))); err != nil {
-		t.Fatalf("duplicate should be ignored, got %v", err)
+	// CronJob이 리포트 행을 고친 경우: 다시 발행하면 최신 DB 값으로 맞춰진다.
+	if err := w.PutReports(ctx, []querymodel.ReportItem{querymodel.NewReportItem("pid", report(3, 71))}); err != nil {
+		t.Fatal(err)
 	}
 	var r querymodel.ReportItem
-	if !get("VEHICLE#pid", "REPORT#2026-12-08#00000000000000000003", &r) || *r.Score != 70 {
+	if !get("VEHICLE#pid", "REPORT#2026-12-08#00000000000000000003", &r) || *r.Score != 71 {
 		t.Fatalf("report = %+v", r)
 	}
 
 	start := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
 	e := querymodel.Event{ID: 1, Type: "OVERSPEED", StartedAt: start, EndedAt: start, OverspeedKm: 1.2}
 	for range 2 {
-		if err := w.PutEvent(ctx, querymodel.NewEventItem("pid", e)); err != nil {
+		if err := w.PutEvents(ctx, []querymodel.EventItem{querymodel.NewEventItem("pid", e)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -119,9 +120,26 @@ func TestPutReport와_PutEvent_한번_쓴_항목은_바꾸지_않는다(t *testi
 	}
 }
 
+func TestPutEvents_여러_묶음을_모두_쓴다(t *testing.T) {
+	ctx := context.Background()
+	c, table := ddbtest.NewTable(t)
+	w := querymodel.NewWriter(c, table)
+	start := time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+	items := make([]querymodel.EventItem, 130)
+	for i := range items {
+		items[i] = querymodel.NewEventItem("pid", querymodel.Event{ID: int64(i + 1), Type: "TURN", StartedAt: start.Add(time.Duration(i) * time.Second), EndedAt: start})
+	}
+	if err := w.PutEvents(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(ddbtest.Items(t, c, table)); n != 130 {
+		t.Errorf("items = %d, want 130", n)
+	}
+}
+
 func TestWriter_테이블이_없으면_오류다(t *testing.T) {
 	w := querymodel.NewWriter(ddbtest.Client(t), "no-such-table")
-	if err := w.PutReport(context.Background(), querymodel.NewReportItem("pid", report(1, 1))); err == nil {
+	if err := w.PutReports(context.Background(), []querymodel.ReportItem{querymodel.NewReportItem("pid", report(1, 1))}); err == nil {
 		t.Fatal("expected error")
 	}
 }
