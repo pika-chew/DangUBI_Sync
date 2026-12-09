@@ -16,7 +16,7 @@ AWS와의 통신은 프라이빗 Pod가 시작하는 아웃바운드 HTTPS + Sig
 ## 식별자와 데이터 경계
 
 - 프라이빗 DB의 차량 식별자는 가명 VIN(`vehicle_id`)이다. AWS의 기존 raw 데이터에는 이 가명 VIN이 이미 존재한다.
-- **고객 조회용 DynamoDB와 API 응답에는 가명 VIN을 넣지 않는다.** Sync가 차량 연결 시 Vault Transit `transit/hmac/vehicle-public-id`로 공개 ID를 만들고 `vehicle_public_id`에 저장한다. 저장된 공개 ID는 HMAC 키 교체 후에도 재사용한다.
+- **고객 조회용 DynamoDB와 API 응답에는 가명 VIN을 넣지 않는다.** Sync가 차량 연결 시 Vault Transit `transit/hmac/vehicle-public-id`로 공개 ID를 만들고 `vehicle_public_id`에 저장한다. 공개 ID는 HMAC-SHA256 결과를 URL에 안전한 base64(패딩 없음)로 바꾼 43자 문자열이며, Vault 응답의 키 버전을 `key_version`에 함께 저장한다. 저장된 공개 ID는 HMAC 키 교체 후에도 재사용한다.
 - 프라이빗 DB에 `sub ↔ vehicle_id ↔ public_id` 대응이 남고, 조회 모델에는 `sub ↔ publicId`와 `publicId ↔ 조회 데이터`만 남는다. raw 데이터와 고객 조회 데이터의 접근 권한은 별도로 관리한다.
 - 차량은 평생 한 사용자에게만 연결된다. `vehicle_link.vehicle_id`의 전체 UNIQUE 제약으로 재배정을 막는다.
 - 차량 첫 연결 시 이미 만들어진 점수 리포트와 개별 이벤트 기록도 조회 모델로 채운다.
@@ -39,7 +39,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 ## PostgreSQL 스키마 변경안
 
-기존 `trip`, `trip_microtrip`, `score_segment`, `trip_score_metric`, `vehicle_score_report`의 컬럼과 점수 산식은 변경하지 않는다. 새 테이블과 확장할 `outbox`는 CronJob의 기존 스키마 적용 경로와 정합성을 맞춰야 한다. 시각 컬럼은 기존 DB와 같이 `TIMESTAMP(3)`에 UTC를 저장한다.
+기존 `trip`, `trip_microtrip`, `score_segment`, `trip_score_metric`, `vehicle_score_report`의 컬럼과 점수 산식은 변경하지 않는다. 새 테이블과 확장할 `outbox`의 DDL은 모두 CronJob 저장소의 스키마 적용 경로에서만 관리한다. Sync 저장소에는 DDL·마이그레이션을 두지 않고, Sync는 이미 만들어진 테이블을 읽고 쓰는 전달 역할만 한다. 시각 컬럼은 기존 DB와 같이 `TIMESTAMP(3)`에 UTC를 저장한다.
 
 ### `app_user` — Cognito 사용자
 
@@ -72,7 +72,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `created_at` | `TIMESTAMP(3)` | NOT NULL |
 | `updated_at` | `TIMESTAMP(3)` | NOT NULL |
 
-`public_id`는 `vehicle_public_id`와 `vehicle_id`로 연결하므로 이 테이블에 중복 저장하지 않는다. 사용자당 차량이 한 대로 확정되면 `sub`에도 UNIQUE 제약을 둔다. 여러 대로 확정되면 두지 않는다.
+`public_id`는 `vehicle_public_id`와 `vehicle_id`로 연결하므로 이 테이블에 중복 저장하지 않는다. 사용자 한 명이 차량 여러 대를 연결할 수 있으므로 `sub`에는 UNIQUE 제약을 두지 않고, 사용자별 차량 목록 조회를 위해 `sub` 인덱스를 둔다. 차량 재배정은 `vehicle_id` UNIQUE로 계속 막는다. 사용자당 연결 차량은 설정값 `MAX_VEHICLES_PER_USER`(기본 3)까지이며, 넘는 요청은 `LINK_FAILED` / `VEHICLE_LIMIT_EXCEEDED`로 기록하고 메시지를 정상 처리한다. 탈퇴·차량 제거가 없어 연결은 되돌릴 수 없으므로, 중복 요청으로 후보 차량이 소진되지 않게 하는 장치다.
 
 ### `driving_event` — 개별 발생 기록
 
@@ -98,7 +98,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `sub` | `UUID` | NOT NULL, 대상 사용자 |
 | `event_type` | `VARCHAR(32)` | NOT NULL, `USER_CREATED` / `VEHICLE_LINK_REQUESTED` |
 | `result` | `VARCHAR(32)` | NOT NULL, `PROCESSED` / `LINK_FAILED` |
-| `failure_reason` | `VARCHAR(64)` | NULL, 예: `NO_AVAILABLE_VEHICLE` |
+| `failure_reason` | `VARCHAR(64)` | NULL, `NO_AVAILABLE_VEHICLE` / `VEHICLE_LIMIT_EXCEEDED` |
 | `processed_at` | `TIMESTAMP(3)` | NOT NULL |
 
 차량 후보가 없으면 `LINK_FAILED`를 기록하고 메시지를 정상 처리한다. 같은 `event_id`를 다시 받으면 차량을 재선택하지 않는다.
@@ -122,37 +122,278 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 기존 `UNIQUE(aggregate_type, aggregate_id, event_type)`를 유지한다. `TRIP_EVENTS_RECORDED`는 개별 이벤트마다 한 행이 아니라 점수 계산을 완료한 **trip당 한 행**을 만든다. Sync가 해당 trip의 `driving_event`들을 읽어 발행한다. 기존 `TRIP_STARTED`와 `TRIP_COMPLETED`는 trip 생성·종료 신호이며 개별 운전 이벤트가 아니다.
 
-기존 운영 DB에 `outbox`가 이미 있으므로 `CREATE TABLE IF NOT EXISTS`만으로 새 컬럼이 생기지 않는다. 구현 시 기존 행에도 적용되는 재실행 가능한 `ALTER TABLE` 마이그레이션을 작성한다.
+기존 운영 DB에 `outbox`가 이미 있으므로 `CREATE TABLE IF NOT EXISTS`만으로 새 컬럼이 생기지 않는다. CronJob 저장소에 기존 행에도 적용되는 재실행 가능한 `ALTER TABLE` 마이그레이션을 작성한다.
 
-## DynamoDB 전송 계약 초안
+## 메시지 계약
 
-조회 테이블은 `pk`/`sk`로 사용자 연결, 차량 최신 점수, 리포트 이력, 개별 이벤트를 구분한다. 아래는 항목 분류이며 이벤트 키와 조회 기간·페이지네이션은 구현 전에 확정한다.
+시각은 모두 UTC, RFC 3339, 밀리초 포함 문자열(`2026-12-09T10:00:00.000Z`)이다. 가명 VIN(`vehicle_id`)은 어느 메시지에도 넣지 않는다.
 
-| 분류 | 조회에 사용할 값 | 프라이빗에서 제외할 값 |
+### SQS `user-events.fifo` — 들어오는 요청 (AWS → Sync)
+
+가입과 차량 등록은 별도 이벤트로 받는다. 가입만으로는 차량을 연결하지 않고, 앱에서 차량 등록을 요청할 때마다 1대씩 연결한다.
+
+```json
+{
+  "version": 1,
+  "eventId": "0b6c2f0e-6a7e-4c1a-9a51-2a3f6f4d9e10",
+  "eventType": "USER_CREATED",
+  "sub": "3f1c9a2e-5b7d-4e8f-a1c2-6d9e0f1a2b3c",
+  "occurredAt": "2026-12-09T10:00:00.000Z"
+}
+```
+
+| 필드 | 타입 | 규칙 |
 | --- | --- | --- |
-| 사용자 연결 | `sub`, `publicId`, 연결 시각, 버전 | 가명 VIN |
-| 차량 최신 점수 | `publicId`, `reportDate`, `reportId` 버전, `score`, `penalty`, `scoreChange`, `today`, `window` | 가명 VIN, `recentScores` |
-| 날짜별 리포트 이력 | `publicId`, `reportDate`, `reportId`, `score`, `today`, `window` | 가명 VIN, `recentScores` |
-| 개별 이벤트 | `publicId`, 안정적인 이벤트 ID, 유형, 시작·종료 시각, 과속 구간 거리 | 가명 VIN, microtrip 원본 비트마스크 |
+| `version` | number | 필수, `1`. 모르는 버전은 형식 오류 |
+| `eventId` | string | 필수, 보내는 Lambda가 만든 UUID(최대 128자). `user_event_inbox` PK |
+| `eventType` | string | 필수, `USER_CREATED` / `VEHICLE_LINK_REQUESTED` |
+| `sub` | string | 필수, Cognito 사용자 UUID |
+| `occurredAt` | string | 필수, 요청 발생 시각. 기록·추적용 |
 
-최신 점수는 `reportId` 버전 조건으로 오래된 리포트가 새 점수를 덮지 못하게 하고, 이력·개별 이벤트는 안정적인 ID의 조건부 쓰기로 중복 발행을 막는다. 연결 전 리포트·이벤트는 발행하지 않고, 첫 연결 시 과거 기록을 채운다. 프라이빗 DB의 outbox는 성공 시 `PUBLISHED`, 일시적 오류 시 재시도, 영구 오류 또는 재시도 한도 초과 시 `FAILED`와 알람으로 관리한다.
+SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 처리해 상한 검사가 경합하지 않게 함), `MessageDeduplicationId = eventId`로 보낸다. 개인정보는 넣지 않으며, Sync는 모르는 필드를 무시한다.
 
-현재 Infra의 DynamoDB는 `public_id` 단일 키이므로 이 모델의 `pk`/`sk` 구조, 조회 Lambda, IAM 읽기 권한은 함께 변경해야 한다. Terraform 적용이나 데이터 이전 방식은 아직 확정되지 않았다.
+| `eventType` | 보내는 곳 | Sync 처리 | `user_event_inbox.result` |
+| --- | --- | --- | --- |
+| `USER_CREATED` | Cognito Post Confirmation 트리거 Lambda | `app_user` 생성(이미 있으면 유지) | `PROCESSED` |
+| `VEHICLE_LINK_REQUESTED` | 차량 등록 API Lambda | `app_user`가 없으면 생성, 미연결 차량 1대 선택 → 공개 ID 발급 → `vehicle_link`·outbox `VEHICLE_LINKED` 기록 | `PROCESSED`, 또는 `LINK_FAILED` + `NO_AVAILABLE_VEHICLE` / `VEHICLE_LIMIT_EXCEEDED` |
+
+차량은 자동 배정한다. 후보는 `trip`에 주행 기록이 있고 아직 연결되지 않은 차량이며, trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 고른다. 연결은 트랜잭션 advisory lock으로 한 번에 하나씩 처리해 같은 차량이 두 사용자에게 가거나 상한을 넘지 않게 한다. outbox `VEHICLE_LINKED`의 `payload`는 아래 사용자–차량 연결 항목 JSON이다.
+
+차량 등록 API는 앱이 보내는 `Idempotency-Key`를 `eventId`로 쓴다. 버튼을 여러 번 눌러도 차량이 한 번만 연결된다.
+
+| 경우 | 메시지 처리 |
+| --- | --- |
+| 정상 처리(`LINK_FAILED` 포함) | DB 커밋 후 삭제 |
+| 이미 처리한 `eventId` | 삭제. 차량을 다시 고르지 않는다 |
+| 일시적 오류(DB, Vault) | 삭제하지 않음. 가시성 타임아웃 후 재시도 |
+| 형식 오류(JSON, 필수값, 버전, `eventType`, UUID) | 삭제하지 않음. `maxReceiveCount` 이후 DLQ로 이동하고 Sync는 로그·메트릭으로 알린다 |
+
+큐 설정: FIFO, 롱 폴링 20초, 가시성 타임아웃 60초, DLQ `maxReceiveCount=5`, 보존 14일. Sync는 한 번에 메시지 하나만 받아 처리(최대 30초)와 삭제가 항상 가시성 타임아웃 안에 끝나게 한다. 같은 사용자 메시지의 순서는 FIFO 큐가 지킨다.
+
+### DynamoDB — 나가는 조회 데이터 (Sync → AWS)
+
+PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 나눈다. `reportId`·`eventId`는 문자열 정렬이 숫자 순서와 같도록 20자리로 0을 채운다.
+
+| 항목 | `pk` | `sk` | outbox 이벤트 |
+| --- | --- | --- | --- |
+| 사용자–차량 연결 | `USER#<sub>` | `LINK#<publicId>` | `VEHICLE_LINKED` |
+| 차량 최신 점수 | `VEHICLE#<publicId>` | `SCORE#LATEST` | 점수 리포트 |
+| 날짜별 리포트 이력 | `VEHICLE#<publicId>` | `REPORT#<reportDate>#<reportId>` | 점수 리포트 |
+| 개별 운전 이벤트 | `VEHICLE#<publicId>` | `EVENT#<startedAt>#<eventId>` | `TRIP_EVENTS_RECORDED` |
+
+**사용자–차량 연결**
+
+```json
+{ "sub": "3f1c9a2e-…", "publicId": "3q2-7w8K…", "linkedAt": "2026-12-09T10:00:00.000Z", "version": 1 }
+```
+
+`sub`·`linkedAt`·`version`은 `vehicle_link`, `publicId`는 `vehicle_public_id`에서 온다. 저장된 `version`보다 클 때만 덮어쓴다. 조회 Lambda는 점수·이벤트를 읽기 전에 이 항목이 있는지 확인해, 요청한 사용자에게 연결된 차량인지 검증한다.
+
+**차량 최신 점수**
+
+```json
+{
+  "reportId": 123,
+  "publicId": "3q2-7w8K…",
+  "reportDate": "2026-12-09",
+  "score": 82.4,
+  "penalty": 17.6,
+  "scoreChange": 1.2,
+  "today":  { "distanceKm": 42.5,  "overspeedKm": 1.2, "accel": 3,  "brake": 2,  "turn": 1 },
+  "window": { "distanceKm": 612.3, "overspeedKm": 8.4, "accel": 31, "brake": 20, "turn": 12 }
+}
+```
+
+| 필드 | 출처 `vehicle_score_report` | 규칙 |
+| --- | --- | --- |
+| `reportId` | `id` | 저장된 `reportId`보다 클 때만 덮어써 오래된 리포트가 최신 점수를 덮지 못하게 한다 |
+| `reportDate` | `report_date` | 리포트 생성일(KST). 주행일과 다를 수 있다 |
+| `score`, `penalty` | `score`, `penalty` | 닫힌 구간이 없으면 `null`(미산출). DB 값 그대로 |
+| `scoreChange` | `score_change` | 상승 양수, 하락 음수, 동일 0, 비교 불가 `null` |
+| `*.distanceKm` | `*_distance_m` ÷ 1000 | 소수 첫째 자리 반올림 |
+| `*.overspeedKm` | `*_overspeed_km` | 소수 첫째 자리 반올림 |
+
+반올림은 Sync가 DB 원래 값에서 한 번만 한다. CronJob이 outbox payload에 넣는 값(소수 둘째 자리)은 쓰지 않는다.
+| `*.accel` / `brake` / `turn` | `*_accel_count` / `*_brake_count` / `*_turn_count` | `today`는 이번 리포트에 새로 포함된 trip 합계, `window`는 점수 반영 범위 합계 |
+
+보내지 않는 값: `recentScores`, `window_segment_count`, 가명 VIN.
+
+**날짜별 리포트 이력**은 최신 점수에서 `penalty`·`scoreChange`를 뺀 `reportId`, `publicId`, `reportDate`, `score`, `today`, `window`이다. DB 값으로 덮어쓴다(CronJob이 리포트 행을 고쳐 다시 발행하면 최신 값으로 맞춰진다). 날짜별 점수 추이는 이 항목들의 `reportDate`·`score`로 만든다.
+
+**개별 운전 이벤트**
+
+```json
+{ "eventId": 98765, "publicId": "3q2-7w8K…", "type": "OVERSPEED", "startedAt": "2026-12-09T09:12:03.000Z", "endedAt": "2026-12-09T09:12:41.000Z", "overspeedKm": 0.6 }
+```
+
+`driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. `sk`의 `startedAt`은 UTC 밀리초 형식(`2026-12-09T09:12:03.000Z`)이라 문자열 정렬이 시각 순서와 같고, 같은 시각이면 `eventId` 순이다. 기간 조회는 `sk BETWEEN EVENT#<시작> AND EVENT#<끝>~`처럼 범위로 한다. DB 값으로 덮어쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
+
+항목 값은 outbox payload가 아니라 PostgreSQL에서 다시 읽어 만든다. 연결과 최신 점수는 조건부로 쓰고, 조건에 걸려 쓰지 않은 경우(이미 같거나 더 새 값이 있음)는 성공으로 본다. 리포트 이력과 개별 이벤트는 25개씩 묶어(`BatchWriteItem`) 덮어쓴다. 키마다 값이 DB 행 하나로 정해지므로, 같은 outbox 행을 여러 번 처리해도, DynamoDB를 비우고 다시 채워도 결과가 같다. DynamoDB가 처리하지 못하고 돌려준 항목(처리량 초과 등)은 잠시 뒤 다시 보낸다.
+
+**첫 연결 때 채우기**: `VEHICLE_LINKED`를 처리할 때 연결 항목을 쓴 뒤 그 차량의 모든 리포트(이력, 그중 `reportId`가 가장 큰 것을 최신 점수로)와 모든 개별 이벤트를 쓴다. 묶어 쓰고 묶음 4개를 동시에 보내므로 기록이 수천 건인 차량도 처리 한도(60초) 안에 끝난다. 연결 전 차량의 리포트·이벤트 outbox 행은 `SKIPPED`로 넘기므로, 연결 전 기록은 이 단계에서만 나간다.
+
+### outbox 릴레이
+
+Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`) 처리하고 결과 상태를 같은 트랜잭션에 기록한다. 릴레이가 둘 이상 떠도 같은 행을 함께 처리하지 않는다.
+
+| 이벤트 | 기록하는 곳 | Sync 처리 |
+| --- | --- | --- |
+| `VEHICLE_LINKED` | Sync(차량 연결) | 사용자–차량 연결 항목 발행, 첫 연결 시 과거 리포트·이벤트 채우기 |
+| `VEHICLE_SCORE_REPORTED` | CronJob(점수 리포트) | 최신 점수·리포트 이력 발행. 연결 전 차량이면 `SKIPPED` |
+| `TRIP_EVENTS_RECORDED` | CronJob(점수 계산) | 그 trip의 `driving_event` 발행. 연결 전 차량이면 `SKIPPED` |
+| `TRIP_STARTED`, `TRIP_COMPLETED` | CronJob(예전 적재, 지금은 기록하지 않음) | `SKIPPED`. 고객 조회 데이터가 아니다 |
+| 그 밖의 종류 | — | 조용히 버리지 않고 바로 `FAILED` + 알람. Sync를 고친 뒤 `PENDING`으로 되돌리면 다시 처리된다 |
+
+| 결과 | 상태 |
+| --- | --- |
+| 발행 성공 | `PUBLISHED`, `published_at` 기록, `last_error`·`next_attempt_at` 비움 |
+| 보낼 대상이 아님 | `SKIPPED`, `last_error`에 `skipped: <사유>` |
+| 영구 오류(형식 오류 등) | 바로 `FAILED` |
+| 일시적 오류 | `PENDING` 유지, `attempt_count` 증가, `next_attempt_at` = 10초부터 두 배씩 최대 10분 뒤. **10번째 실패하면 `FAILED`**(10번째 시도까지 약 40분) |
+
+처리기의 DB 쓰기는 savepoint 안에서 하므로, 처리가 실패하면 그 쓰기만 되돌리고 재시도 상태는 남긴다.
+
+종료 신호를 받으면 잡고 있던 행을 마저 처리한 뒤 멈춘다. 그 전에 파드가 강제 종료되면 트랜잭션이 되돌려져 행은 `PENDING`으로 남고, 다음 실행에서 다시 처리한다. 일부 항목을 이미 썼어도 다시 쓰면 결과가 같다.
+
+현재 Infra의 DynamoDB는 `public_id` 단일 키이므로 이 모델의 `pk`/`sk` 구조, 조회 Lambda, IAM 읽기 권한은 함께 변경해야 한다. `user-events.fifo`·DLQ, 가입 트리거 Lambda, 차량 등록 API도 Infra에 아직 없다.
 
 ## 운영과 검증 목표
 
 - Deployment 1개, `Recreate` 전략. 헬스·Prometheus 메트릭은 `net/http`로 제공한다.
 - 미발행 행 수, 가장 오래된 PENDING 행 나이, FAILED 수, 남은 차량 후보 수를 관측한다. CloudWatch heartbeat로 프라이빗 전체 장애를 AWS에서 감지한다.
 - Cognito 사용자 목록과 `app_user`를 주기적으로 대조한다. 탈퇴 기능이 없으므로 목록에서 사라진 계정의 자동 삭제 정책은 이번 범위에 넣지 않는다.
-- 파드 강제 종료, AWS 연결 차단, 릴레이 동시 실행, DynamoDB 재구축을 장애 검증 시나리오로 둔다.
+- 파드 강제 종료, AWS 연결 차단, 릴레이 동시 실행, DynamoDB 재구축을 장애 검증 시나리오로 둔다. 모두 통합 테스트(`internal/publish/failure_integration_test.go`)로 검증한다.
+
+| 시나리오 | 기대 동작 |
+| --- | --- |
+| 처리 도중 파드 강제 종료 | 트랜잭션이 되돌려져 행은 `PENDING`(시도 횟수 그대로). 일부 항목이 이미 써졌어도 다음 실행이 같은 결과를 만든다 |
+| AWS 연결 차단 | 모든 행이 `PENDING`으로 재시도 대기. 10번(약 40분) 안에 복구되면 그대로 발행된다. 더 길면 `FAILED`가 되므로 아래처럼 되돌린다 |
+| 릴레이 동시 실행 | 행마다 한 번만 처리하고, 처리 순서가 섞여도 최신 점수는 `reportId`가 가장 큰 리포트다 |
+| DynamoDB 재구축 | 아래 절차로 이전과 같은 항목이 다시 만들어진다 |
+
+DynamoDB 재구축(테이블을 비웠거나 새로 만든 경우): 연결 이벤트를 다시 처리하면 연결 항목과 함께 차량별 과거 리포트·이벤트가 모두 채워진다.
+
+```sql
+UPDATE outbox SET status = 'PENDING', attempt_count = 0, next_attempt_at = NULL, last_error = NULL, published_at = NULL
+WHERE event_type = 'VEHICLE_LINKED';
+```
+
+장애로 `FAILED`가 된 행을 다시 보낼 때는 같은 `UPDATE`를 `WHERE status = 'FAILED'`로 실행한다. Sync는 행을 스스로 되돌리지 않으므로 원인을 고친 뒤 운영자가 직접 실행한다.
 - 기술 기반은 Go, `pgx/v5`, AWS SDK for Go v2, Prometheus client, Collector와 같은 멀티 스테이지 `scratch` 이미지와 `USER 65532`다.
+
+## 실행 설정
+
+설정은 모두 환경변수로 받는다. GitOps가 일반값은 ConfigMap으로, 비밀값은 Vault → External Secrets → Secret으로 만들어 `envFrom`으로 주입한다. Secret의 키 이름을 환경변수 이름 그대로 쓴다. 비밀값은 일반값 변수에 섞지 않으며, `SYNC_DB_URL`에 계정 정보가 들어 있으면 Sync는 시작하지 않는다.
+
+| 변수 | 주입 | 필수 | 기본값 | 내용 |
+| --- | --- | --- | --- | --- |
+| `SYNC_DB_URL` | ConfigMap | O | | 계정 정보 없는 접속 주소. 예: `postgres://dangubi-postgresql-rw.dangubi-data.svc.cluster.local:5432/ubi` |
+| `SYNC_DB_MAX_CONNS` | ConfigMap | | `4` | 연결 풀 최대 크기 |
+| `SYNC_DB_USER` | Vault | O | | PostgreSQL 계정 |
+| `SYNC_DB_PASSWORD` | Vault | O | | PostgreSQL 비밀번호 |
+| `HTTP_ADDR` | ConfigMap | | `:8080` | 헬스·메트릭 서버 주소 |
+| `SHUTDOWN_TIMEOUT` | ConfigMap | | `10s` | 종료 신호 후 최대 대기 시간 |
+| `LOG_LEVEL` | ConfigMap | | `info` | `debug` / `info` / `warn` / `error` |
+| `VAULT_ADDR` | ConfigMap | O | | Vault 주소, https만 허용. 예: `https://172.16.20.30:8200` |
+| `VAULT_CACERT` | ConfigMap | | 시스템 루트 | Vault 서버 인증서를 검증할 CA 파일 경로. Vault CA(공개 인증서)를 ConfigMap으로 마운트한다 |
+| `VAULT_K8S_AUTH_MOUNT` | ConfigMap | | `kubernetes` | Vault Kubernetes 인증 마운트 |
+| `VAULT_K8S_ROLE` | ConfigMap | | `dangubi-sync` | Vault Kubernetes 인증 역할 |
+| `VAULT_K8S_TOKEN_FILE` | 파드 볼륨 | | `/var/run/secrets/vault/token` | `audience: vault`로 발급한 projected ServiceAccount 토큰 |
+| `VAULT_TRANSIT_MOUNT` | ConfigMap | | `transit` | Transit 엔진 마운트 |
+| `VAULT_TRANSIT_KEY` | ConfigMap | | `vehicle-public-id` | 공개 ID HMAC 키 |
+| `SYNC_USER_EVENTS_QUEUE_URL` | ConfigMap | O | | `user-events.fifo` 큐 URL(`.fifo`로 끝나야 함) |
+| `SYNC_MAX_VEHICLES_PER_USER` | ConfigMap | | `3` | 사용자당 연결 차량 상한 |
+| `AWS_REGION` | ConfigMap | O | | 예: `ap-northeast-2` |
+| `AWS_ACCESS_KEY_ID` | Vault | O | | Sync IAM 사용자 액세스 키 |
+| `AWS_SECRET_ACCESS_KEY` | Vault | O | | Sync IAM 사용자 시크릿 키 |
+| `AWS_ENDPOINT_URL_SQS` | ConfigMap | | 리전 기본값 | SQS 엔드포인트 변경(로컬 테스트용) |
+| `SYNC_DYNAMODB_TABLE` | ConfigMap | O | | 조회 모델 테이블 이름(`pk`·`sk` 문자열 키) |
+| `AWS_ENDPOINT_URL_DYNAMODB` | ConfigMap | | 리전 기본값 | DynamoDB 엔드포인트 변경(로컬 테스트용) |
+| `SYNC_OUTBOX_POLL_INTERVAL` | ConfigMap | | `2s` | 처리할 outbox 행이 없을 때 다시 확인하기까지 대기(최소 `100ms`) |
+| `SYNC_STATS_INTERVAL` | ConfigMap | | `30s` | 운영 지표를 DB에서 모으는 주기(최소 `1s`) |
+| `SYNC_CLOUDWATCH_NAMESPACE` | ConfigMap | | 꺼짐 | CloudWatch heartbeat 네임스페이스. 예: `DangUBI/Sync`. 비우면 보내지 않는다 |
+| `SYNC_HEARTBEAT_INTERVAL` | ConfigMap | | `1m` | heartbeat 주기(최소 `10s`) |
+| `AWS_ENDPOINT_URL_CLOUDWATCH` | ConfigMap | | 리전 기본값 | CloudWatch 엔드포인트 변경(로컬 테스트용) |
+| `SYNC_COGNITO_USER_POOL_ID` | ConfigMap | | 꺼짐 | Cognito 사용자 대조 대상 풀. 비우면 대조하지 않는다 |
+| `SYNC_COGNITO_RECONCILE_INTERVAL` | ConfigMap | | `1h` | Cognito 사용자 대조 주기(최소 `1m`) |
+
+GitOps·Vault에 필요한 준비:
+
+- **DB 계정**: Sync 전용 PostgreSQL 계정을 만들고 Vault `ubi/sync/postgresql`(`username`, `password`)에 둔다. 권한은 점수·이벤트·`trip`·`outbox` 읽기, `outbox` 상태·재시도 컬럼 갱신, Sync 전용 테이블 4개 읽기·쓰기만 준다. 삭제·DDL 권한은 주지 않는다.
+- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`, `dynamodb:BatchWriteItem`, heartbeat를 켤 때 `cloudwatch:PutMetricData`(조건 `cloudwatch:namespace` = 설정한 네임스페이스), 사용자 대조를 켤 때 해당 사용자 풀의 `cognito-idp:ListUsers`이다.
+- **Vault 로그인**: Sync는 정적 Vault 토큰 없이 파드 ServiceAccount로 로그인한다. ESO와 같은 방식이다.
+  - ServiceAccount `dangubi-sync`와, 그 토큰을 `audience: vault`로 `VAULT_K8S_TOKEN_FILE`에 마운트하는 projected volume
+  - Vault 역할 `auth/kubernetes/role/dangubi-sync`: `bound_service_account_names=dangubi-sync`, `bound_service_account_namespaces=dangubi`, `audience=vault`, 정책 `dangubi-sync-transit`
+  - Vault 정책 `dangubi-sync-transit`: `path "transit/hmac/vehicle-public-id/*" { capabilities = ["update"] }`만 허용한다. 키 읽기·내보내기·교체는 허용하지 않는다. Sync는 알고리즘을 고정한 경로(`.../sha2-256`)로 호출한다.
+  - Transit 키 `vehicle-public-id`(내보내기 불가)
+
+Vault 토큰은 메모리에만 두고 수명의 75%가 지나면 다시 로그인한다. 로그인할 때마다 토큰 파일을 다시 읽어 kubelet이 교체한 토큰을 쓴다. Vault는 차량 연결에만 쓰므로 `/readyz`에 넣지 않는다.
+
+운영 지표: Sync는 `SYNC_STATS_INTERVAL`마다 DB를 한 번 조회해 아래 게이지를 갱신한다(스크레이프마다 조회하지 않는다).
+
+| 메트릭 | 내용 |
+| --- | --- |
+| `dangubi_sync_outbox_pending_rows` | `PENDING` 행 수 |
+| `dangubi_sync_outbox_oldest_pending_age_seconds` | 가장 오래된 `PENDING` 행의 나이(없으면 0) |
+| `dangubi_sync_outbox_failed_rows` | `FAILED` 행 수. 0보다 크면 알람 |
+| `dangubi_sync_link_candidates_remaining` | 자동 배정할 수 있는 차량 수. 0이면 새 연결 요청이 `NO_AVAILABLE_VEHICLE`로 실패한다 |
+| `dangubi_sync_stats_last_success_timestamp_seconds`, `dangubi_sync_stats_errors_total` | 지표 조회 성공 시각·실패 수 |
+| `dangubi_sync_outbox_rows_total{event_type,result}` | 릴레이 처리 결과 |
+| `dangubi_sync_user_events_total{outcome}` | 사용자 이벤트 처리 결과 |
+
+CloudWatch heartbeat: `SYNC_CLOUDWATCH_NAMESPACE`를 설정하면 `SYNC_HEARTBEAT_INTERVAL`마다 `Heartbeat`(1), `OutboxPendingRows`, `OutboxOldestPendingAgeSeconds`, `OutboxFailedRows`를 보낸다. 마지막 지표 조회가 수집 주기의 세 배보다 오래됐으면(DB에 닿지 못함) 보내지 않는다. AWS 쪽 `Heartbeat` 알람은 데이터 없음을 장애로 보도록(`TreatMissingData=breaching`) 두어, 파드·노드·DB·네트워크 어느 쪽이 멈춰도 AWS에서 감지한다.
+
+Cognito 사용자 대조: `SYNC_COGNITO_USER_POOL_ID`를 설정하면 주기마다 Cognito 사용자의 `sub`와 `app_user`를 비교해 `dangubi_sync_reconcile_missing_in_db_users`(Cognito에만 있음, 가입 이벤트 유실 의심)와 `dangubi_sync_reconcile_missing_in_cognito_users`(DB에만 있음)를 내보내고, 어긋나면 해당 `sub`를 최대 20개까지 경고 로그에 남긴다. 보고만 하고 고치지 않는다. 가입 확인 전(`UNCONFIRMED`) 사용자와 15분 안에 만든 사용자는 이벤트가 아직 오지 않았을 수 있어 빼고 센다. Cognito에는 `sub` 속성만 요청하며 이메일·Username은 받거나 기록하지 않는다.
+
+HTTP 엔드포인트: `/healthz`는 프로세스가 응답하면 200(liveness), `/readyz`는 PostgreSQL Ping이 성공하면 200·실패하면 503(readiness), `/metrics`는 Prometheus 메트릭이다. DB가 내려가도 프로세스는 종료되지 않고 준비 상태만 실패한다.
+
+## 시연 준비용 관리 명령
+
+개발자가 특정 차량을 특정 사용자에게 미리 연결할 때 쓴다. Sync 파드 안에서 실행하며, 파드에 주입된 DB 계정과 Vault 로그인을 그대로 쓴다. 헬스 서버와 SQS 컨슈머는 띄우지 않는다.
+
+```sh
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin candidates [--limit N]
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin links --sub <sub>
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin link --sub <sub> --vehicle <VIN>
+```
+
+- `candidates`: 연결되지 않은 차량과 trip 수, 마지막 trip 시각. 자동 배정은 이 목록의 위에서부터 고른다.
+- `links`: 사용자에게 연결된 차량(가명 VIN, 공개 ID, 키 버전, 연결 시각).
+- `link`: 지정한 차량을 연결한다. 자동 배정과 같은 경로라 상한, 재배정 금지, 공개 ID 발급, outbox `VEHICLE_LINKED` 기록이 똑같이 적용된다. 규칙에 걸리면 `VEHICLE_ALREADY_LINKED` / `VEHICLE_NOT_FOUND` / `VEHICLE_LIMIT_EXCEEDED`로 실패하고 아무것도 남기지 않는다. 결과는 감사 로그(표준 오류, JSON)에 남는다.
+
+**연결은 되돌릴 수 없다.** 해제 명령은 두지 않는다. 시연을 다시 하려면 새 계정을 쓴다. 출력에 가명 VIN이 나오지만 프라이빗 쪽 정보이며 AWS로 나가는 데이터에는 들어가지 않는다.
+
+### SQS 없이 사용자 이벤트 넣기 (개발자 테스트용)
+
+SQS 큐나 가입 Lambda가 없어도 가입 → 차량 연결 → DynamoDB 발행 흐름을 끝까지 확인할 때 쓴다.
+
+```sh
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin signup [--sub <sub>]
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin request-link --sub <sub>
+```
+
+- `signup`: `USER_CREATED`를 처리한다. `--sub`를 비우면 새 UUID를 만들어 출력한다.
+- `request-link`: `VEHICLE_LINK_REQUESTED`를 처리한다. 자동 배정 규칙대로 차량을 고르고, 연결된 차량 목록을 출력한다. 실패하면 사유(`NO_AVAILABLE_VEHICLE` 등)와 함께 오류로 끝난다.
+- 두 명령 모두 SQS 메시지와 같은 형식의 본문(`eventId`는 `admin-<UUID>`)을 만들어 컨슈머와 같은 처리기로 처리한다. `user_event_inbox`, `app_user`, `vehicle_link`, outbox 기록이 SQS로 받은 것과 똑같이 남고, 처리 결과는 감사 로그에 남는다. SQS 수신·삭제 단계만 건너뛴다.
+- 연결 뒤에는 실행 중인 Sync 릴레이가 outbox `VEHICLE_LINKED`를 발행한다. `SYNC_OUTBOX_POLL_INTERVAL` 안에 DynamoDB에 `USER#<sub>` 연결 항목과 그 차량의 과거 리포트·이벤트가 생긴다.
+- 실제 Cognito에 없는 `sub`로 만든 사용자는 Cognito 대조를 켜면 "DB에만 있음"으로 잡힌다. 이렇게 만든 연결도 되돌릴 수 없으므로 실제 사용자가 쓸 차량이 줄어든다.
+
+## 개발과 테스트
+
+```sh
+go test -race ./...                 # 단위 테스트 (외부 인프라 불필요)
+scripts/test-integration.sh         # PostgreSQL 18·DynamoDB Local 컨테이너를 띄워 통합 테스트(-tags integration) 실행
+```
+
+DynamoDB 통합 테스트는 테스트마다 운영과 같은 키 구조의 새 테이블을 DynamoDB Local에 만든다. 통합 테스트는 `internal/postgres/pgtest/schema.sql`(CronJob 스키마 사본)을 테스트마다 새 데이터베이스에 적용한다. CronJob 스키마가 바뀌면 사본을 다시 복사하고 파일 첫 줄의 커밋 해시를 갱신한다.
 
 ## 아직 결정할 사항
 
-1. **사용자당 차량 수:** 한 대라면 `vehicle_link.sub` UNIQUE와 `USER#<sub> / LINK`; 여러 대라면 복수 연결을 조회하는 키·API가 필요하다.
-2. **차량 후보:** 프라이빗 `trip`에 데이터가 있는 가명 VIN 중 미연결 차량을 고를지, 시뮬레이터 차량 목록을 기준으로 할지.
-3. **DDL 적용 위치:** CronJob의 `trip-schema-postgresql.sql`과 GitOps `db-init`을 사용할지, Sync 저장소의 별도 마이그레이션을 사용할지.
-4. **개별 이벤트 조회 계약:** DynamoDB 이벤트 항목의 정확한 `sk`, 조회 기간, 페이지 크기와 정렬 순서.
+1. ~~**사용자당 차량 수**~~ — 결정: 여러 대, 사용자당 상한 3대(설정값).
+2. ~~**차량 후보**~~ — 결정: 자동 배정. `trip`에 주행 기록이 있는 미연결 가명 VIN 중 trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 연결한다. 시연 준비용으로 개발자가 특정 차량을 특정 사용자에게 연결하는 관리 명령을 둔다.
+3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않고, 통합 테스트용 사본만 둔다.
+4. **개별 이벤트 조회 계약:** ~~`sk`~~ — 결정: `EVENT#<startedAt>#<eventId 20자리>`. 조회 기간, 페이지 크기는 조회 Lambda에서 정한다.
+7. ~~**반올림 방식**~~ — 결정: 지금처럼 둔다. 점수는 DB 값 그대로, 거리는 소수 첫째 자리. CronJob payload의 둘째 자리 반올림 값은 쓰지 않는다.
 5. **과속 구간 경계:** 연속 과속 microtrip 사이의 허용 간격과 `ended_at` 표시 규칙. 점수용 과속거리 합계와의 일치 여부는 반드시 검증한다.
 6. **DynamoDB 기존 테이블 전환:** 현재 `public_id` 단일 키 테이블에서 `pk`/`sk` 조회 모델로 옮기는 순서와 기존 데이터 처리.
 
