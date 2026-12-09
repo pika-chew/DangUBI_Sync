@@ -20,6 +20,7 @@ func validEnv(overrides map[string]string) func(string) string {
 		"AWS_ACCESS_KEY_ID":          "AKIATEST",
 		"AWS_SECRET_ACCESS_KEY":      "aws-secret-xyz",
 		"SYNC_USER_EVENTS_QUEUE_URL": "https://sqs.ap-northeast-2.amazonaws.com/123456789012/user-events.fifo",
+		"SYNC_DYNAMODB_TABLE":        "dangubi-query",
 	}
 	for k, v := range overrides {
 		m[k] = v
@@ -206,7 +207,10 @@ func TestLoad_Vault_주소는_필수이고_https만_받는다(t *testing.T) {
 }
 
 func TestLoad_AWS와_큐_설정을_읽는다(t *testing.T) {
-	cfg, err := Load(validEnv(map[string]string{"AWS_ENDPOINT_URL_SQS": "http://127.0.0.1:4566"}))
+	cfg, err := Load(validEnv(map[string]string{
+		"AWS_ENDPOINT_URL_SQS":      "http://127.0.0.1:4566",
+		"AWS_ENDPOINT_URL_DYNAMODB": "http://127.0.0.1:8000",
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,6 +220,9 @@ func TestLoad_AWS와_큐_설정을_읽는다(t *testing.T) {
 	if cfg.AWS.SQSEndpoint != "http://127.0.0.1:4566" {
 		t.Errorf("SQSEndpoint = %q", cfg.AWS.SQSEndpoint)
 	}
+	if cfg.AWS.DynamoDBEndpoint != "http://127.0.0.1:8000" || cfg.DynamoDBTable != "dangubi-query" {
+		t.Errorf("DynamoDB = %q, %q", cfg.AWS.DynamoDBEndpoint, cfg.DynamoDBTable)
+	}
 	if cfg.UserEventsQueueURL != "https://sqs.ap-northeast-2.amazonaws.com/123456789012/user-events.fifo" {
 		t.Errorf("UserEventsQueueURL = %q", cfg.UserEventsQueueURL)
 	}
@@ -224,11 +231,12 @@ func TestLoad_AWS와_큐_설정을_읽는다(t *testing.T) {
 func TestLoad_AWS_필수값이_없으면_시작하지_않는다(t *testing.T) {
 	_, err := Load(validEnv(map[string]string{
 		"AWS_REGION": "", "AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "SYNC_USER_EVENTS_QUEUE_URL": "",
+		"SYNC_DYNAMODB_TABLE": "",
 	}))
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	for _, key := range []string{"AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "SYNC_USER_EVENTS_QUEUE_URL"} {
+	for _, key := range []string{"AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "SYNC_USER_EVENTS_QUEUE_URL", "SYNC_DYNAMODB_TABLE"} {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("error %q does not mention %s", err, key)
 		}

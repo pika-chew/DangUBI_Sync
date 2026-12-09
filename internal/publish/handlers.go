@@ -1,0 +1,105 @@
+// Package publish는 outbox 이벤트 종류별 처리기다. PostgreSQL에서 값을 읽어 DynamoDB 조회 항목으로 쓴다.
+//
+// 연결 전 차량의 리포트·이벤트는 SKIPPED로 넘기고, 차량이 처음 연결될 때 VEHICLE_LINKED 처리기가
+// 그 차량의 과거 리포트·이벤트를 모두 채운다. 쓰기는 모두 조건부라 같은 항목을 여러 번 써도 결과가 같다.
+package publish
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/pika-chew/DangUBI_Sync/internal/outbox"
+	"github.com/pika-chew/DangUBI_Sync/internal/querymodel"
+)
+
+// 이벤트 종류 (CronJob OutboxEventType).
+const (
+	EventVehicleLinked        = "VEHICLE_LINKED"
+	EventVehicleScoreReported = "VEHICLE_SCORE_REPORTED"
+	EventTripEventsRecorded   = "TRIP_EVENTS_RECORDED"
+)
+
+const skipNotLinked = "vehicle not linked to a user yet; backfilled on first link"
+
+// Store는 조회 항목 저장소다. *querymodel.Writer가 만족한다.
+type Store interface {
+	PutLink(ctx context.Context, item querymodel.LinkItem) error
+	PutLatestScore(ctx context.Context, item querymodel.LatestScoreItem) error
+	PutReport(ctx context.Context, item querymodel.ReportItem) error
+	PutEvent(ctx context.Context, item querymodel.EventItem) error
+}
+
+// Handlers는 outbox 처리기 묶음이다.
+type Handlers struct {
+	store Store
+}
+
+// NewHandlers는 처리기 묶음을 만든다.
+func NewHandlers(store Store) *Handlers {
+	return &Handlers{store: store}
+}
+
+// Map은 Relay에 넘길 이벤트 종류 → 처리기다.
+func (h *Handlers) Map() map[string]outbox.Handler {
+	return map[string]outbox.Handler{
+		EventVehicleLinked: outbox.HandlerFunc(h.vehicleLinked),
+	}
+}
+
+// vehicleLinked는 연결 항목을 쓰고, 그 차량의 과거 리포트·이벤트를 채운다.
+// aggregate_id는 vehicle_link.id다.
+func (h *Handlers) vehicleLinked(ctx context.Context, tx pgx.Tx, row outbox.Row) (outbox.Result, error) {
+	link, err := querymodel.LoadLink(ctx, tx, row.AggregateID)
+	if err != nil {
+		return outbox.Result{}, classify(err)
+	}
+	if err := h.store.PutLink(ctx, querymodel.NewLinkItem(link)); err != nil {
+		return outbox.Result{}, err
+	}
+	if err := h.backfill(ctx, tx, link.VehicleID, link.PublicID); err != nil {
+		return outbox.Result{}, fmt.Errorf("backfill: %w", err)
+	}
+	return outbox.Published(), nil
+}
+
+// backfill은 차량의 모든 리포트(이력 + 최신 점수)와 개별 이벤트를 쓴다.
+// 연결 전에 SKIPPED로 넘긴 항목을 채우는 용도이며, 이미 쓴 항목은 조건부 쓰기로 건너뛴다.
+func (h *Handlers) backfill(ctx context.Context, q querymodel.Querier, vehicleID, publicID string) error {
+	reports, err := querymodel.ReportsForVehicle(ctx, q, vehicleID)
+	if err != nil {
+		return err
+	}
+	for _, r := range reports {
+		if err := h.store.PutReport(ctx, querymodel.NewReportItem(publicID, r)); err != nil {
+			return err
+		}
+	}
+	if len(reports) > 0 {
+		// id 순서로 읽었으므로 마지막이 최신이다.
+		if err := h.store.PutLatestScore(ctx, querymodel.NewLatestScoreItem(publicID, reports[len(reports)-1])); err != nil {
+			return err
+		}
+	}
+
+	events, err := querymodel.EventsForVehicle(ctx, q, vehicleID)
+	if err != nil {
+		return err
+	}
+	for _, e := range events {
+		if err := h.store.PutEvent(ctx, querymodel.NewEventItem(publicID, e)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// classify는 다시 해도 같은 오류(가리키는 행이 없음)를 영구 오류로 표시한다.
+func classify(err error) error {
+	if errors.Is(err, querymodel.ErrNotFound) {
+		return outbox.Permanent(err)
+	}
+	return err
+}

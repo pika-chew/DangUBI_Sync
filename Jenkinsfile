@@ -87,6 +87,8 @@ pipeline {
         TRIVY_IMAGE     = 'aquasec/trivy:0.58.1'
         // 통합 테스트용. 운영 PostgreSQL(GitOps postgresql-cluster.yaml, 18.x)과 같은 메이저 버전
         PG_IMAGE        = 'postgres:18-alpine'
+        // 통합 테스트용 DynamoDB (조회 모델 쓰기 검증)
+        DDB_IMAGE       = 'amazon/dynamodb-local:3.3.2'
         GITLEAKS_IMAGE  = 'zricethezav/gitleaks:v8.21.2'
     }
 
@@ -179,25 +181,38 @@ pipeline {
         stage('Integration Test') {
             steps {
                 script {
-                    def pgAlias = "sync-it-pg-" + env.BUILD_TAG.toLowerCase().replaceAll(/[^a-z0-9-]/, '-')
+                    def suffix = env.BUILD_TAG.toLowerCase().replaceAll(/[^a-z0-9-]/, '-')
+                    def pgAlias = "sync-it-pg-" + suffix
+                    def ddbAlias = "sync-it-ddb-" + suffix
                     def pgPassword = java.util.UUID.randomUUID().toString().replace('-', '')
-                    withEnv(["PG_ALIAS=${pgAlias}", "PG_PASSWORD=${pgPassword}"]) {
+                    withEnv(["PG_ALIAS=${pgAlias}", "DDB_ALIAS=${ddbAlias}", "PG_PASSWORD=${pgPassword}"]) {
                         docker.image(env.PG_IMAGE).withRun("--network ${env.CI_NETWORK} --network-alias ${pgAlias} -e POSTGRES_PASSWORD=\"\$PG_PASSWORD\"") { pg ->
-                            withEnv(["PG_CONTAINER=${pg.id}"]) {
-                                withDocker {
-                                    sh '''
-                                        for i in $(seq 1 60); do
-                                            docker exec "$PG_CONTAINER" pg_isready -U postgres -h 127.0.0.1 > /dev/null 2>&1 && exit 0
-                                            sleep 1
-                                        done
-                                        echo "PostgreSQL이 60초 안에 준비되지 않음"; exit 1
-                                    '''
-                                }
-                                withGo {
-                                    sh '''
-                                        export SYNC_TEST_DATABASE_URL="postgres://postgres:${PG_PASSWORD}@${PG_ALIAS}:5432/postgres?sslmode=disable"
-                                        go run "$GOTESTSUM_PKG" --junitfile "$REPORT_DIR/junit-integration.xml" -- -tags integration -race -count=1 ./...
-                                    '''
+                            docker.image(env.DDB_IMAGE).withRun("--network ${env.CI_NETWORK} --network-alias ${ddbAlias}") { ddb ->
+                                withEnv(["PG_CONTAINER=${pg.id}"]) {
+                                    withDocker {
+                                        sh '''
+                                            for i in $(seq 1 60); do
+                                                docker exec "$PG_CONTAINER" pg_isready -U postgres -h 127.0.0.1 > /dev/null 2>&1 && exit 0
+                                                sleep 1
+                                            done
+                                            echo "PostgreSQL이 60초 안에 준비되지 않음"; exit 1
+                                        '''
+                                    }
+                                    withGo {
+                                        sh '''
+                                            # DynamoDB Local은 준비되면 인증 없는 요청에 HTTP 400을 돌려준다
+                                            ready=""
+                                            for i in $(seq 1 60); do
+                                                code="$(curl -s -o /dev/null -w '%{http_code}' "http://${DDB_ALIAS}:8000" || true)"
+                                                if [ "$code" = "400" ]; then ready=1; break; fi
+                                                sleep 1
+                                            done
+                                            [ -n "$ready" ] || { echo "DynamoDB Local이 60초 안에 준비되지 않음"; exit 1; }
+                                            export SYNC_TEST_DATABASE_URL="postgres://postgres:${PG_PASSWORD}@${PG_ALIAS}:5432/postgres?sslmode=disable"
+                                            export SYNC_TEST_DYNAMODB_ENDPOINT="http://${DDB_ALIAS}:8000"
+                                            go run "$GOTESTSUM_PKG" --junitfile "$REPORT_DIR/junit-integration.xml" -- -tags integration -race -count=1 ./...
+                                        '''
+                                    }
                                 }
                             }
                         }

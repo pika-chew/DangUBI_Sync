@@ -39,6 +39,8 @@ const (
 	// ConfigMap
 	envAWSRegion          = "AWS_REGION"
 	envSQSEndpoint        = "AWS_ENDPOINT_URL_SQS"
+	envDynamoDBEndpoint   = "AWS_ENDPOINT_URL_DYNAMODB"
+	envDynamoDBTable      = "SYNC_DYNAMODB_TABLE"
 	envUserEventsQueueURL = "SYNC_USER_EVENTS_QUEUE_URL"
 	envMaxVehiclesPerUser = "SYNC_MAX_VEHICLES_PER_USER"
 	// Vault 비밀값 (ubi/sync/aws)
@@ -69,6 +71,8 @@ type Config struct {
 	AWS             AWS
 	// UserEventsQueueURL은 user-events.fifo 큐 주소다.
 	UserEventsQueueURL string
+	// DynamoDBTable은 조회 모델(pk·sk) 테이블 이름이다.
+	DynamoDBTable string
 	// MaxVehiclesPerUser는 사용자당 연결할 수 있는 차량 수 상한이다.
 	MaxVehiclesPerUser int
 }
@@ -81,6 +85,8 @@ type AWS struct {
 	SecretAccessKey Secret
 	// SQSEndpoint는 SQS 엔드포인트를 바꿀 때만 쓴다(로컬 테스트용). 비어 있으면 리전 기본값이다.
 	SQSEndpoint string
+	// DynamoDBEndpoint는 DynamoDB 엔드포인트를 바꿀 때만 쓴다(로컬 테스트용). 비어 있으면 리전 기본값이다.
+	DynamoDBEndpoint string
 }
 
 // DB는 프라이빗 PostgreSQL 접속 설정이다.
@@ -217,12 +223,20 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.AWS.SecretAccessKey = Secret(get(envAWSSecretAccessKey)); cfg.AWS.SecretAccessKey == "" {
 		errs = append(errs, fmt.Errorf("%s: required (Vault secret)", envAWSSecretAccessKey))
 	}
-	if v := get(envSQSEndpoint); v != "" {
-		if u, err := url.Parse(v); err != nil || u.Host == "" || u.User != nil {
-			errs = append(errs, fmt.Errorf("%s: must be a URL without credentials", envSQSEndpoint))
-		} else {
-			cfg.AWS.SQSEndpoint = v
+	for env, dst := range map[string]*string{
+		envSQSEndpoint:      &cfg.AWS.SQSEndpoint,
+		envDynamoDBEndpoint: &cfg.AWS.DynamoDBEndpoint,
+	} {
+		if v := get(env); v != "" {
+			if u, err := url.Parse(v); err != nil || u.Host == "" || u.User != nil {
+				errs = append(errs, fmt.Errorf("%s: must be a URL without credentials", env))
+			} else {
+				*dst = v
+			}
 		}
+	}
+	if cfg.DynamoDBTable = get(envDynamoDBTable); cfg.DynamoDBTable == "" {
+		errs = append(errs, fmt.Errorf("%s: required", envDynamoDBTable))
 	}
 	if v := get(envUserEventsQueueURL); v == "" {
 		errs = append(errs, fmt.Errorf("%s: required", envUserEventsQueueURL))

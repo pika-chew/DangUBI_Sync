@@ -7,6 +7,7 @@ package awsclient
 import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 
 	"github.com/pika-chew/DangUBI_Sync/internal/config"
@@ -26,6 +27,15 @@ func SQS(cfg config.AWS) *sqs.Client {
 	return sqs.NewFromConfig(Config(cfg), func(o *sqs.Options) {
 		if cfg.SQSEndpoint != "" {
 			o.BaseEndpoint = aws.String(cfg.SQSEndpoint)
+		}
+	})
+}
+
+// DynamoDB는 DynamoDB 클라이언트를 만든다. 이 시점에는 AWS에 접속하지 않는다.
+func DynamoDB(cfg config.AWS) *dynamodb.Client {
+	return dynamodb.NewFromConfig(Config(cfg), func(o *dynamodb.Options) {
+		if cfg.DynamoDBEndpoint != "" {
+			o.BaseEndpoint = aws.String(cfg.DynamoDBEndpoint)
 		}
 	})
 }

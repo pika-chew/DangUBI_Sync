@@ -45,6 +45,8 @@ func unreachableDBEnv() map[string]string {
 		"AWS_SECRET_ACCESS_KEY":      "secret",
 		"AWS_ENDPOINT_URL_SQS":       "http://127.0.0.1:1",
 		"SYNC_USER_EVENTS_QUEUE_URL": "http://127.0.0.1:1/123456789012/user-events.fifo",
+		"SYNC_DYNAMODB_TABLE":        "dangubi-query",
+		"AWS_ENDPOINT_URL_DYNAMODB":  "http://127.0.0.1:1",
 	}
 }
 

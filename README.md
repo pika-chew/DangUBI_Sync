@@ -226,6 +226,10 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 
 `driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. 같은 키가 없을 때만 쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
 
+항목 값은 outbox payload가 아니라 PostgreSQL에서 다시 읽어 만든다. 조건에 걸려 쓰지 않은 경우(이미 같거나 더 새 값이 있음)는 성공으로 본다. 그래서 같은 outbox 행을 여러 번 처리해도, DynamoDB를 비우고 다시 채워도 결과가 같다.
+
+**첫 연결 때 채우기**: `VEHICLE_LINKED`를 처리할 때 연결 항목을 쓴 뒤 그 차량의 모든 리포트(이력, 그중 `reportId`가 가장 큰 것을 최신 점수로)와 모든 개별 이벤트를 쓴다. 연결 전 차량의 리포트·이벤트 outbox 행은 `SKIPPED`로 넘기므로, 연결 전 기록은 이 단계에서만 나간다.
+
 ### outbox 릴레이
 
 Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`) 처리하고 결과 상태를 같은 트랜잭션에 기록한다. 릴레이가 둘 이상 떠도 같은 행을 함께 처리하지 않는다.
@@ -283,11 +287,13 @@ Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`)
 | `AWS_ACCESS_KEY_ID` | Vault | O | | Sync IAM 사용자 액세스 키 |
 | `AWS_SECRET_ACCESS_KEY` | Vault | O | | Sync IAM 사용자 시크릿 키 |
 | `AWS_ENDPOINT_URL_SQS` | ConfigMap | | 리전 기본값 | SQS 엔드포인트 변경(로컬 테스트용) |
+| `SYNC_DYNAMODB_TABLE` | ConfigMap | O | | 조회 모델 테이블 이름(`pk`·`sk` 문자열 키) |
+| `AWS_ENDPOINT_URL_DYNAMODB` | ConfigMap | | 리전 기본값 | DynamoDB 엔드포인트 변경(로컬 테스트용) |
 
 GitOps·Vault에 필요한 준비:
 
 - **DB 계정**: Sync 전용 PostgreSQL 계정을 만들고 Vault `ubi/sync/postgresql`(`username`, `password`)에 둔다. 권한은 점수·이벤트·`trip`·`outbox` 읽기, `outbox` 상태·재시도 컬럼 갱신, Sync 전용 테이블 4개 읽기·쓰기만 준다. 삭제·DDL 권한은 주지 않는다.
-- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 지금 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`이고, DynamoDB 쓰기와 CloudWatch heartbeat 권한은 해당 기능을 만들 때 더한다.
+- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`이다. CloudWatch heartbeat 권한은 해당 기능을 만들 때 더한다.
 - **Vault 로그인**: Sync는 정적 Vault 토큰 없이 파드 ServiceAccount로 로그인한다. ESO와 같은 방식이다.
   - ServiceAccount `dangubi-sync`와, 그 토큰을 `audience: vault`로 `VAULT_K8S_TOKEN_FILE`에 마운트하는 projected volume
   - Vault 역할 `auth/kubernetes/role/dangubi-sync`: `bound_service_account_names=dangubi-sync`, `bound_service_account_namespaces=dangubi`, `audience=vault`, 정책 `dangubi-sync-transit`
@@ -318,10 +324,10 @@ kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin link --sub <s
 
 ```sh
 go test -race ./...                 # 단위 테스트 (외부 인프라 불필요)
-scripts/test-integration.sh         # PostgreSQL 18 컨테이너를 띄워 통합 테스트(-tags integration) 실행
+scripts/test-integration.sh         # PostgreSQL 18·DynamoDB Local 컨테이너를 띄워 통합 테스트(-tags integration) 실행
 ```
 
-통합 테스트는 `internal/postgres/pgtest/schema.sql`(CronJob 스키마 사본)을 테스트마다 새 데이터베이스에 적용한다. CronJob 스키마가 바뀌면 사본을 다시 복사하고 파일 첫 줄의 커밋 해시를 갱신한다.
+DynamoDB 통합 테스트는 테스트마다 운영과 같은 키 구조의 새 테이블을 DynamoDB Local에 만든다. 통합 테스트는 `internal/postgres/pgtest/schema.sql`(CronJob 스키마 사본)을 테스트마다 새 데이터베이스에 적용한다. CronJob 스키마가 바뀌면 사본을 다시 복사하고 파일 첫 줄의 커밋 해시를 갱신한다.
 
 ## 아직 결정할 사항
 
