@@ -226,7 +226,26 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 
 `driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. 같은 키가 없을 때만 쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
 
-연결 전 리포트·이벤트는 발행하지 않고(`SKIPPED`), 첫 연결 시 과거 기록을 채운다. outbox는 성공 시 `PUBLISHED`, 일시적 오류 시 재시도, 영구 오류나 재시도 한도 초과 시 `FAILED`와 알람으로 관리한다.
+### outbox 릴레이
+
+Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`) 처리하고 결과 상태를 같은 트랜잭션에 기록한다. 릴레이가 둘 이상 떠도 같은 행을 함께 처리하지 않는다.
+
+| 이벤트 | 기록하는 곳 | Sync 처리 |
+| --- | --- | --- |
+| `VEHICLE_LINKED` | Sync(차량 연결) | 사용자–차량 연결 항목 발행, 첫 연결 시 과거 리포트·이벤트 채우기 |
+| `VEHICLE_SCORE_REPORTED` | CronJob(점수 리포트) | 최신 점수·리포트 이력 발행. 연결 전 차량이면 `SKIPPED` |
+| `TRIP_EVENTS_RECORDED` | CronJob(점수 계산) | 그 trip의 `driving_event` 발행. 연결 전 차량이면 `SKIPPED` |
+| `TRIP_STARTED`, `TRIP_COMPLETED` | CronJob(예전 적재, 지금은 기록하지 않음) | `SKIPPED`. 고객 조회 데이터가 아니다 |
+| 그 밖의 종류 | — | 조용히 버리지 않고 바로 `FAILED` + 알람. Sync를 고친 뒤 `PENDING`으로 되돌리면 다시 처리된다 |
+
+| 결과 | 상태 |
+| --- | --- |
+| 발행 성공 | `PUBLISHED`, `published_at` 기록, `last_error`·`next_attempt_at` 비움 |
+| 보낼 대상이 아님 | `SKIPPED`, `last_error`에 `skipped: <사유>` |
+| 영구 오류(형식 오류 등) | 바로 `FAILED` |
+| 일시적 오류 | `PENDING` 유지, `attempt_count` 증가, `next_attempt_at` = 10초부터 두 배씩 최대 10분 뒤. **10번째 실패하면 `FAILED`**(10번째 시도까지 약 40분) |
+
+처리기의 DB 쓰기는 savepoint 안에서 하므로, 처리가 실패하면 그 쓰기만 되돌리고 재시도 상태는 남긴다.
 
 현재 Infra의 DynamoDB는 `public_id` 단일 키이므로 이 모델의 `pk`/`sk` 구조, 조회 Lambda, IAM 읽기 권한은 함께 변경해야 한다. `user-events.fifo`·DLQ, 가입 트리거 Lambda, 차량 등록 API도 Infra에 아직 없다.
 
