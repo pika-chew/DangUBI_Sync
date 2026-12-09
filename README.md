@@ -179,7 +179,7 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 | 사용자–차량 연결 | `USER#<sub>` | `LINK#<publicId>` | `VEHICLE_LINKED` |
 | 차량 최신 점수 | `VEHICLE#<publicId>` | `SCORE#LATEST` | 점수 리포트 |
 | 날짜별 리포트 이력 | `VEHICLE#<publicId>` | `REPORT#<reportDate>#<reportId>` | 점수 리포트 |
-| 개별 운전 이벤트 | `VEHICLE#<publicId>` | `EVENT#<startedAt>#<eventId>` (미확정) | `TRIP_EVENTS_RECORDED` |
+| 개별 운전 이벤트 | `VEHICLE#<publicId>` | `EVENT#<startedAt>#<eventId>` | `TRIP_EVENTS_RECORDED` |
 
 **사용자–차량 연결**
 
@@ -212,19 +212,21 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 | `scoreChange` | `score_change` | 상승 양수, 하락 음수, 동일 0, 비교 불가 `null` |
 | `*.distanceKm` | `*_distance_m` ÷ 1000 | 소수 첫째 자리 반올림 |
 | `*.overspeedKm` | `*_overspeed_km` | 소수 첫째 자리 반올림 |
+
+반올림은 Sync가 DB 원래 값에서 한 번만 한다. CronJob이 outbox payload에 넣는 값(소수 둘째 자리)은 쓰지 않는다.
 | `*.accel` / `brake` / `turn` | `*_accel_count` / `*_brake_count` / `*_turn_count` | `today`는 이번 리포트에 새로 포함된 trip 합계, `window`는 점수 반영 범위 합계 |
 
 보내지 않는 값: `recentScores`, `window_segment_count`, 가명 VIN.
 
 **날짜별 리포트 이력**은 최신 점수에서 `penalty`·`scoreChange`를 뺀 `reportId`, `publicId`, `reportDate`, `score`, `today`, `window`이다. 같은 키가 없을 때만 쓴다. 날짜별 점수 추이는 이 항목들의 `reportDate`·`score`로 만든다.
 
-**개별 운전 이벤트**(초안, 조회 조건과 함께 확정)
+**개별 운전 이벤트**
 
 ```json
 { "eventId": 98765, "publicId": "3q2-7w8K…", "type": "OVERSPEED", "startedAt": "2026-12-09T09:12:03.000Z", "endedAt": "2026-12-09T09:12:41.000Z", "overspeedKm": 0.6 }
 ```
 
-`driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. 같은 키가 없을 때만 쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
+`driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. `sk`의 `startedAt`은 UTC 밀리초 형식(`2026-12-09T09:12:03.000Z`)이라 문자열 정렬이 시각 순서와 같고, 같은 시각이면 `eventId` 순이다. 기간 조회는 `sk BETWEEN EVENT#<시작> AND EVENT#<끝>~`처럼 범위로 한다. 같은 키가 없을 때만 쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
 
 항목 값은 outbox payload가 아니라 PostgreSQL에서 다시 읽어 만든다. 조건에 걸려 쓰지 않은 경우(이미 같거나 더 새 값이 있음)는 성공으로 본다. 그래서 같은 outbox 행을 여러 번 처리해도, DynamoDB를 비우고 다시 채워도 결과가 같다.
 
@@ -375,7 +377,8 @@ DynamoDB 통합 테스트는 테스트마다 운영과 같은 키 구조의 새 
 1. ~~**사용자당 차량 수**~~ — 결정: 여러 대, 사용자당 상한 3대(설정값).
 2. ~~**차량 후보**~~ — 결정: 자동 배정. `trip`에 주행 기록이 있는 미연결 가명 VIN 중 trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 연결한다. 시연 준비용으로 개발자가 특정 차량을 특정 사용자에게 연결하는 관리 명령을 둔다.
 3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않고, 통합 테스트용 사본만 둔다.
-4. **개별 이벤트 조회 계약:** DynamoDB 이벤트 항목의 정확한 `sk`, 조회 기간, 페이지 크기와 정렬 순서.
+4. **개별 이벤트 조회 계약:** ~~`sk`~~ — 결정: `EVENT#<startedAt>#<eventId 20자리>`. 조회 기간, 페이지 크기는 조회 Lambda에서 정한다.
+7. ~~**반올림 방식**~~ — 결정: 지금처럼 둔다. 점수는 DB 값 그대로, 거리는 소수 첫째 자리. CronJob payload의 둘째 자리 반올림 값은 쓰지 않는다.
 5. **과속 구간 경계:** 연속 과속 microtrip 사이의 허용 간격과 `ended_at` 표시 규칙. 점수용 과속거리 합계와의 일치 여부는 반드시 검증한다.
 6. **DynamoDB 기존 테이블 전환:** 현재 `public_id` 단일 키 테이블에서 `pk`/`sk` 조회 모델로 옮기는 순서와 기존 데이터 처리.
 
