@@ -12,10 +12,14 @@ import (
 // validEnv는 필수값만 채운 환경이다. 테스트마다 필요한 값을 덮어쓴다.
 func validEnv(overrides map[string]string) func(string) string {
 	m := map[string]string{
-		"SYNC_DB_URL":      "postgres://db.example:5432/ubi?sslmode=disable",
-		"SYNC_DB_USER":     "sync",
-		"SYNC_DB_PASSWORD": "s3cr3t-pw",
-		"VAULT_ADDR":       "https://vault.example:8200",
+		"SYNC_DB_URL":                "postgres://db.example:5432/ubi?sslmode=disable",
+		"SYNC_DB_USER":               "sync",
+		"SYNC_DB_PASSWORD":           "s3cr3t-pw",
+		"VAULT_ADDR":                 "https://vault.example:8200",
+		"AWS_REGION":                 "ap-northeast-2",
+		"AWS_ACCESS_KEY_ID":          "AKIATEST",
+		"AWS_SECRET_ACCESS_KEY":      "aws-secret-xyz",
+		"SYNC_USER_EVENTS_QUEUE_URL": "https://sqs.ap-northeast-2.amazonaws.com/123456789012/user-events.fifo",
 	}
 	for k, v := range overrides {
 		m[k] = v
@@ -146,7 +150,7 @@ func TestSecret_출력과_로그에_값이_드러나지_않는다(t *testing.T) 
 		logs.String(),
 	}
 	for _, out := range outputs {
-		if strings.Contains(out, "s3cr3t-pw") {
+		if strings.Contains(out, "s3cr3t-pw") || strings.Contains(out, "aws-secret-xyz") {
 			t.Errorf("secret leaked: %s", out)
 		}
 	}
@@ -198,5 +202,44 @@ func TestLoad_Vault_주소는_필수이고_https만_받는다(t *testing.T) {
 		if err != nil && strings.Contains(err.Error(), "token@") {
 			t.Errorf("error echoes address: %v", err)
 		}
+	}
+}
+
+func TestLoad_AWS와_큐_설정을_읽는다(t *testing.T) {
+	cfg, err := Load(validEnv(map[string]string{"AWS_ENDPOINT_URL_SQS": "http://127.0.0.1:4566"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AWS.Region != "ap-northeast-2" || cfg.AWS.AccessKeyID != "AKIATEST" || cfg.AWS.SecretAccessKey.Reveal() != "aws-secret-xyz" {
+		t.Errorf("AWS = %+v", cfg.AWS)
+	}
+	if cfg.AWS.SQSEndpoint != "http://127.0.0.1:4566" {
+		t.Errorf("SQSEndpoint = %q", cfg.AWS.SQSEndpoint)
+	}
+	if cfg.UserEventsQueueURL != "https://sqs.ap-northeast-2.amazonaws.com/123456789012/user-events.fifo" {
+		t.Errorf("UserEventsQueueURL = %q", cfg.UserEventsQueueURL)
+	}
+}
+
+func TestLoad_AWS_필수값이_없으면_시작하지_않는다(t *testing.T) {
+	_, err := Load(validEnv(map[string]string{
+		"AWS_REGION": "", "AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "SYNC_USER_EVENTS_QUEUE_URL": "",
+	}))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, key := range []string{"AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "SYNC_USER_EVENTS_QUEUE_URL"} {
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("error %q does not mention %s", err, key)
+		}
+	}
+}
+
+func TestLoad_큐_주소는_FIFO여야_한다(t *testing.T) {
+	_, err := Load(validEnv(map[string]string{
+		"SYNC_USER_EVENTS_QUEUE_URL": "https://sqs.ap-northeast-2.amazonaws.com/123456789012/user-events",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "SYNC_USER_EVENTS_QUEUE_URL") {
+		t.Fatalf("err = %v", err)
 	}
 }

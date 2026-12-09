@@ -256,10 +256,16 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 | `VAULT_K8S_TOKEN_FILE` | 파드 볼륨 | | `/var/run/secrets/vault/token` | `audience: vault`로 발급한 projected ServiceAccount 토큰 |
 | `VAULT_TRANSIT_MOUNT` | ConfigMap | | `transit` | Transit 엔진 마운트 |
 | `VAULT_TRANSIT_KEY` | ConfigMap | | `vehicle-public-id` | 공개 ID HMAC 키 |
+| `SYNC_USER_EVENTS_QUEUE_URL` | ConfigMap | O | | `user-events.fifo` 큐 URL(`.fifo`로 끝나야 함) |
+| `AWS_REGION` | ConfigMap | O | | 예: `ap-northeast-2` |
+| `AWS_ACCESS_KEY_ID` | Vault | O | | Sync IAM 사용자 액세스 키 |
+| `AWS_SECRET_ACCESS_KEY` | Vault | O | | Sync IAM 사용자 시크릿 키 |
+| `AWS_ENDPOINT_URL_SQS` | ConfigMap | | 리전 기본값 | SQS 엔드포인트 변경(로컬 테스트용) |
 
 GitOps·Vault에 필요한 준비:
 
 - **DB 계정**: Sync 전용 PostgreSQL 계정을 만들고 Vault `ubi/sync/postgresql`(`username`, `password`)에 둔다. 권한은 점수·이벤트·`trip`·`outbox` 읽기, `outbox` 상태·재시도 컬럼 갱신, Sync 전용 테이블 4개 읽기·쓰기만 준다. 삭제·DDL 권한은 주지 않는다.
+- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 지금 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`이고, DynamoDB 쓰기와 CloudWatch heartbeat 권한은 해당 기능을 만들 때 더한다.
 - **Vault 로그인**: Sync는 정적 Vault 토큰 없이 파드 ServiceAccount로 로그인한다. ESO와 같은 방식이다.
   - ServiceAccount `dangubi-sync`와, 그 토큰을 `audience: vault`로 `VAULT_K8S_TOKEN_FILE`에 마운트하는 projected volume
   - Vault 역할 `auth/kubernetes/role/dangubi-sync`: `bound_service_account_names=dangubi-sync`, `bound_service_account_namespaces=dangubi`, `audience=vault`, 정책 `dangubi-sync-transit`

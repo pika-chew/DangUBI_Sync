@@ -13,11 +13,14 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
+	"golang.org/x/sync/errgroup"
 
+	"github.com/pika-chew/DangUBI_Sync/internal/awsclient"
 	"github.com/pika-chew/DangUBI_Sync/internal/config"
 	"github.com/pika-chew/DangUBI_Sync/internal/health"
 	"github.com/pika-chew/DangUBI_Sync/internal/postgres"
 	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
+	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
 	"github.com/pika-chew/DangUBI_Sync/internal/vault"
 )
 
@@ -59,8 +62,12 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 	if err != nil {
 		return fmt.Errorf("vault: %w", err)
 	}
-	// 차량 연결(SQS 컨슈머)에서 쓴다.
+	// 차량 연결(VEHICLE_LINK_REQUESTED 처리)에서 쓴다.
 	_ = publicid.NewService(vaultClient)
+
+	consumer := userevent.NewConsumer(
+		awsclient.SQS(cfg.AWS), cfg.UserEventsQueueURL,
+		userevent.NewProcessor(pool), logger.With("component", "user-events"), reg)
 
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
@@ -71,8 +78,22 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 	srv := health.NewServer(reg, map[string]health.Check{
 		"postgres": pool.Ping,
 	})
-	if err := srv.Serve(ctx, ln, cfg.ShutdownTimeout); err != nil {
-		return fmt.Errorf("health server: %w", err)
+
+	// 헬스 서버와 컨슈머는 함께 돌고, 종료 신호나 한쪽의 오류로 함께 멈춘다.
+	// 컨슈머는 받은 메시지를 마저 처리한 뒤 돌아오고, 그다음 DB 풀을 닫는다.
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		if err := srv.Serve(gctx, ln, cfg.ShutdownTimeout); err != nil {
+			return fmt.Errorf("health server: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() error {
+		logger.Info("user event consumer started")
+		return consumer.Run(gctx)
+	})
+	if err := g.Wait(); err != nil {
+		return err
 	}
 
 	logger.Info("shutdown complete")

@@ -39,6 +39,12 @@ func unreachableDBEnv() map[string]string {
 		"SYNC_DB_USER":     "sync",
 		"SYNC_DB_PASSWORD": "pw",
 		"VAULT_ADDR":       "https://127.0.0.1:1",
+		// SQS도 닫힌 포트를 가리켜 실제 AWS에 접속하지 않는다. 수신 실패는 재시도하며 프로세스는 계속 뜬다.
+		"AWS_REGION":                 "ap-northeast-2",
+		"AWS_ACCESS_KEY_ID":          "AKIATEST",
+		"AWS_SECRET_ACCESS_KEY":      "secret",
+		"AWS_ENDPOINT_URL_SQS":       "http://127.0.0.1:1",
+		"SYNC_USER_EVENTS_QUEUE_URL": "http://127.0.0.1:1/123456789012/user-events.fifo",
 	}
 }
 
@@ -94,6 +100,9 @@ func TestRun_DB가_없어도_뜨고_readyz만_실패하며_종료_신호에_정�
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return after cancel")
+	}
+	if !strings.Contains(logs.String(), "user event consumer started") {
+		t.Errorf("consumer did not start:\n%s", logs)
 	}
 	if !strings.Contains(logs.String(), "shutdown complete") {
 		t.Errorf("missing shutdown log:\n%s", logs)

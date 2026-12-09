@@ -36,6 +36,14 @@ const (
 	envVaultTransitMount = "VAULT_TRANSIT_MOUNT"
 	envVaultTransitKey   = "VAULT_TRANSIT_KEY"
 
+	// ConfigMap
+	envAWSRegion          = "AWS_REGION"
+	envSQSEndpoint        = "AWS_ENDPOINT_URL_SQS"
+	envUserEventsQueueURL = "SYNC_USER_EVENTS_QUEUE_URL"
+	// Vault 비밀값 (ubi/sync/aws)
+	envAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
+	envAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
+
 	defaultHTTPAddr        = ":8080"
 	defaultShutdownTimeout = 10 * time.Second
 	defaultDBMaxConns      = 4
@@ -56,6 +64,19 @@ type Config struct {
 	LogLevel        slog.Level
 	DB              DB
 	Vault           Vault
+	AWS             AWS
+	// UserEventsQueueURL은 user-events.fifo 큐 주소다.
+	UserEventsQueueURL string
+}
+
+// AWS는 AWS 접속 설정이다. 액세스 키는 GitOps가 Vault ubi/sync/aws에서 주입한다.
+// SDK 기본 자격 증명 체인(프로필, IMDS 등)은 쓰지 않고 이 키만 쓴다.
+type AWS struct {
+	Region          string
+	AccessKeyID     string
+	SecretAccessKey Secret
+	// SQSEndpoint는 SQS 엔드포인트를 바꿀 때만 쓴다(로컬 테스트용). 비어 있으면 리전 기본값이다.
+	SQSEndpoint string
 }
 
 // DB는 프라이빗 PostgreSQL 접속 설정이다.
@@ -180,6 +201,30 @@ func Load(getenv func(string) string) (Config, error) {
 		if v := get(env); v != "" {
 			*dst = v
 		}
+	}
+
+	if cfg.AWS.Region = get(envAWSRegion); cfg.AWS.Region == "" {
+		errs = append(errs, fmt.Errorf("%s: required", envAWSRegion))
+	}
+	if cfg.AWS.AccessKeyID = get(envAWSAccessKeyID); cfg.AWS.AccessKeyID == "" {
+		errs = append(errs, fmt.Errorf("%s: required (Vault secret)", envAWSAccessKeyID))
+	}
+	if cfg.AWS.SecretAccessKey = Secret(get(envAWSSecretAccessKey)); cfg.AWS.SecretAccessKey == "" {
+		errs = append(errs, fmt.Errorf("%s: required (Vault secret)", envAWSSecretAccessKey))
+	}
+	if v := get(envSQSEndpoint); v != "" {
+		if u, err := url.Parse(v); err != nil || u.Host == "" || u.User != nil {
+			errs = append(errs, fmt.Errorf("%s: must be a URL without credentials", envSQSEndpoint))
+		} else {
+			cfg.AWS.SQSEndpoint = v
+		}
+	}
+	if v := get(envUserEventsQueueURL); v == "" {
+		errs = append(errs, fmt.Errorf("%s: required", envUserEventsQueueURL))
+	} else if u, err := url.Parse(v); err != nil || u.Host == "" || !strings.HasSuffix(u.Path, ".fifo") {
+		errs = append(errs, fmt.Errorf("%s: must be a FIFO queue URL (ending in .fifo)", envUserEventsQueueURL))
+	} else {
+		cfg.UserEventsQueueURL = v
 	}
 
 	if len(errs) > 0 {
