@@ -4,7 +4,6 @@ package userevent_test
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -31,19 +30,15 @@ func newPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// fakeHMAC는 Vault 대신 입력의 SHA-256을 돌려준다.
-type fakeHMAC struct{ err error }
+// failingIssuer는 공개 ID 발급이 실패하는 경우를 흉내 낸다.
+type failingIssuer struct{}
 
-func (f fakeHMAC) HMAC(_ context.Context, input []byte) (int, []byte, error) {
-	if f.err != nil {
-		return 0, nil, f.err
-	}
-	sum := sha256.Sum256(input)
-	return 1, sum[:], nil
+func (failingIssuer) Issue(context.Context, publicid.Querier, string) (publicid.PublicID, error) {
+	return publicid.PublicID{}, errors.New("issue failed")
 }
 
 func newProcessor(pool *pgxpool.Pool) *userevent.Processor {
-	return userevent.NewProcessor(pool, vehiclelink.NewLinker(publicid.NewService(fakeHMAC{}), 3))
+	return userevent.NewProcessor(pool, vehiclelink.NewLinker(publicid.NewService(), 3))
 }
 
 func seedTrip(t *testing.T, pool *pgxpool.Pool, vin string) {
@@ -280,10 +275,10 @@ func TestHandle_상한을_넘으면_VEHICLE_LIMIT_EXCEEDED로_기록한다(t *te
 	}
 }
 
-func TestHandle_Vault_오류는_일시적_오류이고_아무것도_커밋하지_않는다(t *testing.T) {
+func TestHandle_공개ID_발급_오류는_일시적_오류이고_아무것도_커밋하지_않는다(t *testing.T) {
 	pool := newPool(t)
 	seedTrip(t, pool, "VIN-A")
-	p := userevent.NewProcessor(pool, vehiclelink.NewLinker(publicid.NewService(fakeHMAC{err: errors.New("vault down")}), 3))
+	p := userevent.NewProcessor(pool, vehiclelink.NewLinker(failingIssuer{}, 3))
 
 	_, _, err := p.Handle(context.Background(), message("evt-1", "VEHICLE_LINK_REQUESTED", sub))
 	if err == nil || errors.Is(err, userevent.ErrMalformed) {

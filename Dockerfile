@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /dangu
 RUN mkdir /runtime && mkdir -m 1777 /runtime/tmp
 
 FROM scratch
-# 빈 실행 이미지에서도 AWS·Vault HTTPS 연결을 검증할 수 있도록 CA 인증서를 복사한다.
+# 빈 실행 이미지에서도 AWS HTTPS 연결을 검증할 수 있도록 CA 인증서를 복사한다.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /dangubi-sync /dangubi-sync
 COPY --from=build /runtime/ /

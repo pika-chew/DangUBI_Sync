@@ -38,7 +38,6 @@ func unreachableDBEnv() map[string]string {
 		"SYNC_DB_URL":      "postgres://127.0.0.1:1/ubi?sslmode=disable",
 		"SYNC_DB_USER":     "sync",
 		"SYNC_DB_PASSWORD": "pw",
-		"VAULT_ADDR":       "https://127.0.0.1:1",
 		// SQS도 닫힌 포트를 가리켜 실제 AWS에 접속하지 않는다. 수신 실패는 재시도하며 프로세스는 계속 뜬다.
 		"AWS_REGION":                 "ap-northeast-2",
 		"AWS_ACCESS_KEY_ID":          "AKIATEST",
