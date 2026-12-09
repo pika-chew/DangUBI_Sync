@@ -14,8 +14,12 @@ import (
 
 const (
 	waitTimeSeconds = 20 // 롱 폴링. 큐의 receive_wait_time_seconds와 같다.
-	maxMessages     = 10
-	// 메시지 하나를 처리할 최대 시간. 큐 가시성 타임아웃(60초)보다 짧아야 처리 중에 다시 전달되지 않는다.
+	// 한 번에 하나만 받는다. 받은 메시지는 모두 받는 순간부터 가시성 타임아웃(60초)이 흐르므로,
+	// 여러 개를 받아 차례로 처리하면 뒤 메시지는 처리 전에 다시 보이게 된다(수신 횟수 증가, 삭제 실패).
+	// 하나씩 받으면 처리(30초)와 삭제(10초)가 항상 60초 안에 끝난다. 가입·연결 요청은 양이 적어 처리량 문제가 없고,
+	// 같은 사용자(MessageGroupId)의 순서는 FIFO 큐가 지킨다(앞 메시지를 지우기 전에는 뒤 메시지를 주지 않는다).
+	maxMessages = 1
+	// 메시지 하나를 처리할 최대 시간. handleTimeout + deleteTimeout이 가시성 타임아웃보다 짧아야 한다.
 	handleTimeout = 30 * time.Second
 	deleteTimeout = 10 * time.Second
 
@@ -65,7 +69,6 @@ func (c *Consumer) Run(ctx context.Context) error {
 			MaxNumberOfMessages: maxMessages,
 			WaitTimeSeconds:     waitTimeSeconds,
 			MessageSystemAttributeNames: []types.MessageSystemAttributeName{
-				types.MessageSystemAttributeNameMessageGroupId,
 				types.MessageSystemAttributeNameApproximateReceiveCount,
 			},
 		})
@@ -82,25 +85,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 			continue
 		}
 		backoff = minBackoff
-		c.handleBatch(ctx, out.Messages)
+		for _, m := range out.Messages {
+			c.handleOne(ctx, m)
+		}
 	}
 	return nil
-}
-
-// handleBatch는 받은 순서대로 처리한다. FIFO 순서를 지키려고, 어떤 메시지를 남기면
-// 같은 MessageGroupId(같은 사용자)의 뒤 메시지는 이번에 처리하지 않고 함께 남긴다.
-func (c *Consumer) handleBatch(ctx context.Context, msgs []types.Message) {
-	blocked := map[string]bool{}
-	for _, m := range msgs {
-		group := m.Attributes[string(types.MessageSystemAttributeNameMessageGroupId)]
-		if blocked[group] {
-			c.metrics.outcomes.WithLabelValues("deferred").Inc()
-			continue
-		}
-		if !c.handleOne(ctx, m) {
-			blocked[group] = true
-		}
-	}
 }
 
 // handleOne은 메시지 하나를 처리하고, 지웠으면 true를 돌려준다.
@@ -152,7 +141,7 @@ func newConsumerMetrics(reg prometheus.Registerer) *consumerMetrics {
 	m := &consumerMetrics{
 		outcomes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "dangubi_sync_user_events_total",
-			Help: "User events by outcome: processed, link_failed, duplicate, retry, malformed, deferred.",
+			Help: "User events by outcome: processed, link_failed, duplicate, retry, malformed.",
 		}, []string{"outcome"}),
 		receiveErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "dangubi_sync_user_events_receive_errors_total",

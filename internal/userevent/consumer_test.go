@@ -116,12 +116,12 @@ func runConsumer(t *testing.T, f *fakeSQS, h Handler) (*Consumer, *bytes.Buffer)
 }
 
 func TestConsumer_처리한_메시지만_지운다(t *testing.T) {
-	f := &fakeSQS{batches: [][]types.Message{{
-		msg("1", "u1", "ok:1"),
-		msg("2", "u2", "dup:2"),
-		msg("3", "u3", "retry:3"),
-		msg("4", "u4", "bad:4"),
-	}}}
+	f := &fakeSQS{batches: [][]types.Message{
+		{msg("1", "u1", "ok:1")},
+		{msg("2", "u2", "dup:2")},
+		{msg("3", "u3", "retry:3")},
+		{msg("4", "u4", "bad:4")},
+	}}
 	c, _ := runConsumer(t, f, &fakeHandler{})
 
 	if got, want := strings.Join(f.deleted, ","), "rh-1,rh-2"; got != want {
@@ -134,46 +134,26 @@ func TestConsumer_처리한_메시지만_지운다(t *testing.T) {
 	}
 }
 
-func TestConsumer_남긴_메시지_뒤의_같은_사용자_메시지는_처리하지_않는다(t *testing.T) {
-	f := &fakeSQS{batches: [][]types.Message{{
-		msg("1", "userA", "retry:1"),
-		msg("2", "userB", "ok:2"),
-		msg("3", "userA", "ok:3"), // userA의 1번이 남았으므로 순서를 지키려면 처리하면 안 된다
-		msg("4", "userB", "ok:4"),
-	}}}
-	h := &fakeHandler{}
-	c, _ := runConsumer(t, f, h)
-
-	if got, want := strings.Join(h.handled, ","), "retry:1,ok:2,ok:4"; got != want {
-		t.Errorf("handled = %s, want %s", got, want)
-	}
-	if got, want := strings.Join(f.deleted, ","), "rh-2,rh-4"; got != want {
-		t.Errorf("deleted = %s, want %s", got, want)
-	}
-	if got := testutil.ToFloat64(c.metrics.outcomes.WithLabelValues("deferred")); got != 1 {
-		t.Errorf("deferred = %v, want 1", got)
-	}
-}
-
-func TestConsumer_롱폴링으로_그룹ID와_수신횟수를_함께_받는다(t *testing.T) {
+// 한 번에 하나만 받아야 처리(30초)+삭제(10초)가 가시성 타임아웃(60초) 안에 끝난다.
+func TestConsumer_롱폴링으로_한번에_하나씩_수신횟수와_함께_받는다(t *testing.T) {
 	f := &fakeSQS{batches: [][]types.Message{{}}}
 	runConsumer(t, f, &fakeHandler{})
 
 	in := f.lastInput
-	if in.WaitTimeSeconds != 20 || in.MaxNumberOfMessages != 10 {
+	if in.WaitTimeSeconds != 20 || in.MaxNumberOfMessages != 1 {
 		t.Errorf("wait=%d max=%d", in.WaitTimeSeconds, in.MaxNumberOfMessages)
 	}
 	attrs := fmt.Sprint(in.MessageSystemAttributeNames)
-	if !strings.Contains(attrs, "MessageGroupId") || !strings.Contains(attrs, "ApproximateReceiveCount") {
+	if !strings.Contains(attrs, "ApproximateReceiveCount") {
 		t.Errorf("attributes = %s", attrs)
 	}
 }
 
 func TestConsumer_삭제가_실패해도_멈추지_않고_다음_메시지를_처리한다(t *testing.T) {
-	f := &fakeSQS{deleteErr: errors.New("throttled"), batches: [][]types.Message{{
-		msg("1", "u1", "ok:1"),
-		msg("2", "u1", "ok:2"),
-	}}}
+	f := &fakeSQS{deleteErr: errors.New("throttled"), batches: [][]types.Message{
+		{msg("1", "u1", "ok:1")},
+		{msg("2", "u1", "ok:2")},
+	}}
 	h := &fakeHandler{}
 	c, _ := runConsumer(t, f, h)
 
@@ -207,7 +187,7 @@ func TestConsumer_종료_신호가_와도_받은_메시지는_끝까지_처리�
 	c := NewConsumer(f, "q", h, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), prometheus.NewRegistry())
 
 	cancel() // 메시지를 받은 직후 종료 신호가 온 상황
-	c.handleBatch(ctx, []types.Message{msg("1", "u1", "ok:1")})
+	c.handleOne(ctx, msg("1", "u1", "ok:1"))
 
 	if h.ctxErr[0] != nil {
 		t.Errorf("handler ctx was cancelled: %v", h.ctxErr[0])
@@ -226,5 +206,12 @@ func TestConsumer_형식_오류_로그에_본문을_남기지_않는다(t *testi
 	}
 	if !strings.Contains(logs.String(), "malformed user event left for DLQ") {
 		t.Errorf("missing malformed log: %s", logs)
+	}
+}
+
+func TestConsumer_처리와_삭제_한도가_가시성_타임아웃_안에_든다(t *testing.T) {
+	const visibilityTimeout = 60 * time.Second // README 큐 설정
+	if maxMessages*handleTimeout+deleteTimeout >= visibilityTimeout {
+		t.Errorf("batch budget %v exceeds visibility timeout %v", maxMessages*handleTimeout+deleteTimeout, visibilityTimeout)
 	}
 }

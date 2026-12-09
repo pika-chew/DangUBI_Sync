@@ -168,7 +168,7 @@ SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 
 | 일시적 오류(DB, Vault) | 삭제하지 않음. 가시성 타임아웃 후 재시도 |
 | 형식 오류(JSON, 필수값, 버전, `eventType`, UUID) | 삭제하지 않음. `maxReceiveCount` 이후 DLQ로 이동하고 Sync는 로그·메트릭으로 알린다 |
 
-큐 설정: FIFO, 롱 폴링 20초, 가시성 타임아웃 60초, DLQ `maxReceiveCount=5`, 보존 14일.
+큐 설정: FIFO, 롱 폴링 20초, 가시성 타임아웃 60초, DLQ `maxReceiveCount=5`, 보존 14일. Sync는 한 번에 메시지 하나만 받아 처리(최대 30초)와 삭제가 항상 가시성 타임아웃 안에 끝나게 한다. 같은 사용자 메시지의 순서는 FIFO 큐가 지킨다.
 
 ### DynamoDB — 나가는 조회 데이터 (Sync → AWS)
 
