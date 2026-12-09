@@ -45,7 +45,8 @@ func NewHandlers(store Store) *Handlers {
 // Map은 Relay에 넘길 이벤트 종류 → 처리기다.
 func (h *Handlers) Map() map[string]outbox.Handler {
 	return map[string]outbox.Handler{
-		EventVehicleLinked: outbox.HandlerFunc(h.vehicleLinked),
+		EventVehicleLinked:        outbox.HandlerFunc(h.vehicleLinked),
+		EventVehicleScoreReported: outbox.HandlerFunc(h.scoreReported),
 	}
 }
 
@@ -61,6 +62,29 @@ func (h *Handlers) vehicleLinked(ctx context.Context, tx pgx.Tx, row outbox.Row)
 	}
 	if err := h.backfill(ctx, tx, link.VehicleID, link.PublicID); err != nil {
 		return outbox.Result{}, fmt.Errorf("backfill: %w", err)
+	}
+	return outbox.Published(), nil
+}
+
+// scoreReported는 리포트 이력과 최신 점수를 쓴다. aggregate_id는 vehicle_score_report.id다.
+// 연결 전 차량이면 SKIPPED로 넘기고, 연결될 때 vehicleLinked가 채운다.
+func (h *Handlers) scoreReported(ctx context.Context, tx pgx.Tx, row outbox.Row) (outbox.Result, error) {
+	report, err := querymodel.LoadReport(ctx, tx, row.AggregateID)
+	if err != nil {
+		return outbox.Result{}, classify(err)
+	}
+	publicID, linked, err := querymodel.LinkedPublicID(ctx, tx, report.VehicleID)
+	if err != nil {
+		return outbox.Result{}, err
+	}
+	if !linked {
+		return outbox.Skipped(skipNotLinked), nil
+	}
+	if err := h.store.PutReport(ctx, querymodel.NewReportItem(publicID, report)); err != nil {
+		return outbox.Result{}, err
+	}
+	if err := h.store.PutLatestScore(ctx, querymodel.NewLatestScoreItem(publicID, report)); err != nil {
+		return outbox.Result{}, err
 	}
 	return outbox.Published(), nil
 }
