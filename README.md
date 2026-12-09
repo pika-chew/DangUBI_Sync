@@ -72,7 +72,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `created_at` | `TIMESTAMP(3)` | NOT NULL |
 | `updated_at` | `TIMESTAMP(3)` | NOT NULL |
 
-`public_id`는 `vehicle_public_id`와 `vehicle_id`로 연결하므로 이 테이블에 중복 저장하지 않는다. 사용자 한 명이 차량 여러 대를 연결할 수 있으므로 `sub`에는 UNIQUE 제약을 두지 않고, 사용자별 차량 목록 조회를 위해 `sub` 인덱스를 둔다. 차량 재배정은 `vehicle_id` UNIQUE로 계속 막는다.
+`public_id`는 `vehicle_public_id`와 `vehicle_id`로 연결하므로 이 테이블에 중복 저장하지 않는다. 사용자 한 명이 차량 여러 대를 연결할 수 있으므로 `sub`에는 UNIQUE 제약을 두지 않고, 사용자별 차량 목록 조회를 위해 `sub` 인덱스를 둔다. 차량 재배정은 `vehicle_id` UNIQUE로 계속 막는다. 사용자당 연결 차량은 설정값 `MAX_VEHICLES_PER_USER`(기본 3)까지이며, 넘는 요청은 `LINK_FAILED` / `VEHICLE_LIMIT_EXCEEDED`로 기록하고 메시지를 정상 처리한다. 탈퇴·차량 제거가 없어 연결은 되돌릴 수 없으므로, 중복 요청으로 후보 차량이 소진되지 않게 하는 장치다.
 
 ### `driving_event` — 개별 발생 기록
 
@@ -98,7 +98,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `sub` | `UUID` | NOT NULL, 대상 사용자 |
 | `event_type` | `VARCHAR(32)` | NOT NULL, `USER_CREATED` / `VEHICLE_LINK_REQUESTED` |
 | `result` | `VARCHAR(32)` | NOT NULL, `PROCESSED` / `LINK_FAILED` |
-| `failure_reason` | `VARCHAR(64)` | NULL, 예: `NO_AVAILABLE_VEHICLE` |
+| `failure_reason` | `VARCHAR(64)` | NULL, `NO_AVAILABLE_VEHICLE` / `VEHICLE_LIMIT_EXCEEDED` |
 | `processed_at` | `TIMESTAMP(3)` | NOT NULL |
 
 차량 후보가 없으면 `LINK_FAILED`를 기록하고 메시지를 정상 처리한다. 같은 `event_id`를 다시 받으면 차량을 재선택하지 않는다.
@@ -151,7 +151,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 ## 아직 결정할 사항
 
-1. ~~**사용자당 차량 수**~~ — 결정: 여러 대. 사용자당 상한을 둘지는 미정.
+1. ~~**사용자당 차량 수**~~ — 결정: 여러 대, 사용자당 상한 3대(설정값).
 2. **차량 후보:** 프라이빗 `trip`에 데이터가 있는 가명 VIN 중 미연결 차량을 고를지, 시뮬레이터 차량 목록을 기준으로 할지.
 3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않는다.
 4. **개별 이벤트 조회 계약:** DynamoDB 이벤트 항목의 정확한 `sk`, 조회 기간, 페이지 크기와 정렬 순서.
