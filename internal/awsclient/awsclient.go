@@ -7,6 +7,7 @@ package awsclient
 import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 
@@ -36,6 +37,15 @@ func DynamoDB(cfg config.AWS) *dynamodb.Client {
 	return dynamodb.NewFromConfig(Config(cfg), func(o *dynamodb.Options) {
 		if cfg.DynamoDBEndpoint != "" {
 			o.BaseEndpoint = aws.String(cfg.DynamoDBEndpoint)
+		}
+	})
+}
+
+// CloudWatch는 CloudWatch 클라이언트를 만든다. 이 시점에는 AWS에 접속하지 않는다.
+func CloudWatch(cfg config.AWS) *cloudwatch.Client {
+	return cloudwatch.NewFromConfig(Config(cfg), func(o *cloudwatch.Options) {
+		if cfg.CloudWatchEndpoint != "" {
+			o.BaseEndpoint = aws.String(cfg.CloudWatchEndpoint)
 		}
 	})
 }

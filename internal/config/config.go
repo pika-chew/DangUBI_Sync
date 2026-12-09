@@ -44,6 +44,10 @@ const (
 	envUserEventsQueueURL = "SYNC_USER_EVENTS_QUEUE_URL"
 	envMaxVehiclesPerUser = "SYNC_MAX_VEHICLES_PER_USER"
 	envOutboxPollInterval = "SYNC_OUTBOX_POLL_INTERVAL"
+	envStatsInterval      = "SYNC_STATS_INTERVAL"
+	envCloudWatchNS       = "SYNC_CLOUDWATCH_NAMESPACE"
+	envHeartbeatInterval  = "SYNC_HEARTBEAT_INTERVAL"
+	envCloudWatchEndpoint = "AWS_ENDPOINT_URL_CLOUDWATCH"
 	// Vault 비밀값 (ubi/sync/aws)
 	envAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	envAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
@@ -53,6 +57,8 @@ const (
 	defaultDBMaxConns      = 4
 	defaultMaxVehicles     = 3
 	defaultOutboxPoll      = 2 * time.Second
+	defaultStatsInterval   = 30 * time.Second
+	defaultHeartbeat       = time.Minute
 
 	defaultVaultAuthMount    = "kubernetes"
 	defaultVaultRole         = "dangubi-sync"
@@ -79,6 +85,12 @@ type Config struct {
 	MaxVehiclesPerUser int
 	// OutboxPollInterval은 처리할 outbox 행이 없을 때 다시 확인하기까지 기다리는 시간이다.
 	OutboxPollInterval time.Duration
+	// StatsInterval은 운영 지표(미발행 행, FAILED 수, 남은 후보 수)를 DB에서 모으는 주기다.
+	StatsInterval time.Duration
+	// CloudWatchNamespace가 비어 있으면 CloudWatch heartbeat를 보내지 않는다.
+	CloudWatchNamespace string
+	// HeartbeatInterval은 CloudWatch heartbeat 주기다.
+	HeartbeatInterval time.Duration
 }
 
 // AWS는 AWS 접속 설정이다. 액세스 키는 GitOps가 Vault ubi/sync/aws에서 주입한다.
@@ -91,6 +103,8 @@ type AWS struct {
 	SQSEndpoint string
 	// DynamoDBEndpoint는 DynamoDB 엔드포인트를 바꿀 때만 쓴다(로컬 테스트용). 비어 있으면 리전 기본값이다.
 	DynamoDBEndpoint string
+	// CloudWatchEndpoint는 CloudWatch 엔드포인트를 바꿀 때만 쓴다(로컬 테스트용). 비어 있으면 리전 기본값이다.
+	CloudWatchEndpoint string
 }
 
 // DB는 프라이빗 PostgreSQL 접속 설정이다.
@@ -141,6 +155,8 @@ func Load(getenv func(string) string) (Config, error) {
 		DB:                 DB{MaxConns: defaultDBMaxConns},
 		MaxVehiclesPerUser: defaultMaxVehicles,
 		OutboxPollInterval: defaultOutboxPoll,
+		StatsInterval:      defaultStatsInterval,
+		HeartbeatInterval:  defaultHeartbeat,
 		Vault: Vault{
 			AuthMount:    defaultVaultAuthMount,
 			Role:         defaultVaultRole,
@@ -229,8 +245,9 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, fmt.Errorf("%s: required (Vault secret)", envAWSSecretAccessKey))
 	}
 	for env, dst := range map[string]*string{
-		envSQSEndpoint:      &cfg.AWS.SQSEndpoint,
-		envDynamoDBEndpoint: &cfg.AWS.DynamoDBEndpoint,
+		envSQSEndpoint:        &cfg.AWS.SQSEndpoint,
+		envDynamoDBEndpoint:   &cfg.AWS.DynamoDBEndpoint,
+		envCloudWatchEndpoint: &cfg.AWS.CloudWatchEndpoint,
 	} {
 		if v := get(env); v != "" {
 			if u, err := url.Parse(v); err != nil || u.Host == "" || u.User != nil {
@@ -251,17 +268,25 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.UserEventsQueueURL = v
 	}
 
-	if v := get(envOutboxPollInterval); v != "" {
+	minDuration := func(env string, min time.Duration, dst *time.Duration) {
+		v := get(env)
+		if v == "" {
+			return
+		}
 		d, err := time.ParseDuration(v)
 		switch {
 		case err != nil:
-			errs = append(errs, fmt.Errorf("%s: %w", envOutboxPollInterval, err))
-		case d < 100*time.Millisecond:
-			errs = append(errs, fmt.Errorf("%s: must be at least 100ms, got %s", envOutboxPollInterval, v))
+			errs = append(errs, fmt.Errorf("%s: %w", env, err))
+		case d < min:
+			errs = append(errs, fmt.Errorf("%s: must be at least %s, got %s", env, min, v))
 		default:
-			cfg.OutboxPollInterval = d
+			*dst = d
 		}
 	}
+	minDuration(envOutboxPollInterval, 100*time.Millisecond, &cfg.OutboxPollInterval)
+	minDuration(envStatsInterval, time.Second, &cfg.StatsInterval)
+	minDuration(envHeartbeatInterval, 10*time.Second, &cfg.HeartbeatInterval)
+	cfg.CloudWatchNamespace = get(envCloudWatchNS)
 
 	if v := get(envMaxVehiclesPerUser); v != "" {
 		n, err := strconv.Atoi(v)

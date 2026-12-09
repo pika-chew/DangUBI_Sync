@@ -283,3 +283,30 @@ func TestLoad_outbox_확인_주기는_기본_2초이고_바꿀_수_있다(t *tes
 		}
 	}
 }
+
+func TestLoad_운영_지표와_heartbeat_설정(t *testing.T) {
+	cfg, err := Load(validEnv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StatsInterval != 30*time.Second || cfg.HeartbeatInterval != time.Minute || cfg.CloudWatchNamespace != "" {
+		t.Errorf("defaults = %v %v %q", cfg.StatsInterval, cfg.HeartbeatInterval, cfg.CloudWatchNamespace)
+	}
+	cfg, err = Load(validEnv(map[string]string{
+		"SYNC_STATS_INTERVAL": "15s", "SYNC_HEARTBEAT_INTERVAL": "2m", "SYNC_CLOUDWATCH_NAMESPACE": "DangUBI/Sync",
+		"AWS_ENDPOINT_URL_CLOUDWATCH": "http://127.0.0.1:4566",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StatsInterval != 15*time.Second || cfg.HeartbeatInterval != 2*time.Minute ||
+		cfg.CloudWatchNamespace != "DangUBI/Sync" || cfg.AWS.CloudWatchEndpoint != "http://127.0.0.1:4566" {
+		t.Errorf("custom = %+v", cfg)
+	}
+	_, err = Load(validEnv(map[string]string{"SYNC_STATS_INTERVAL": "10ms", "SYNC_HEARTBEAT_INTERVAL": "1s"}))
+	for _, key := range []string{"SYNC_STATS_INTERVAL", "SYNC_HEARTBEAT_INTERVAL"} {
+		if err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("err = %v, want %s", err, key)
+		}
+	}
+}

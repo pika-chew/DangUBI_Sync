@@ -24,6 +24,7 @@ import (
 	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
 	"github.com/pika-chew/DangUBI_Sync/internal/publish"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel"
+	"github.com/pika-chew/DangUBI_Sync/internal/stats"
 	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
 	"github.com/pika-chew/DangUBI_Sync/internal/vault"
 	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
@@ -119,6 +120,14 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 	relay := outbox.NewRelay(pool, publish.NewHandlers(writer).Map(), cfg.OutboxPollInterval,
 		logger.With("component", "outbox-relay"), reg)
 
+	collector := stats.NewCollector(pool, cfg.StatsInterval, logger.With("component", "stats"), reg)
+	var heartbeat *stats.Heartbeat
+	if cfg.CloudWatchNamespace != "" {
+		// 지표가 수집 주기 세 번 넘게 갱신되지 않으면(DB에 닿지 못함) heartbeat를 멈춘다.
+		heartbeat = stats.NewHeartbeat(awsclient.CloudWatch(cfg.AWS), cfg.CloudWatchNamespace, collector,
+			cfg.HeartbeatInterval, 3*cfg.StatsInterval, logger.With("component", "heartbeat"), reg)
+	}
+
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.HTTPAddr, err)
@@ -146,6 +155,15 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 		logger.Info("outbox relay started")
 		return relay.Run(gctx)
 	})
+	g.Go(func() error { return collector.Run(gctx) })
+	if heartbeat != nil {
+		g.Go(func() error {
+			logger.Info("cloudwatch heartbeat started", "namespace", cfg.CloudWatchNamespace)
+			return heartbeat.Run(gctx)
+		})
+	} else {
+		logger.Info("cloudwatch heartbeat disabled", "reason", "SYNC_CLOUDWATCH_NAMESPACE is empty")
+	}
 	if err := g.Wait(); err != nil {
 		return err
 	}

@@ -292,11 +292,15 @@ Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`)
 | `SYNC_DYNAMODB_TABLE` | ConfigMap | O | | 조회 모델 테이블 이름(`pk`·`sk` 문자열 키) |
 | `AWS_ENDPOINT_URL_DYNAMODB` | ConfigMap | | 리전 기본값 | DynamoDB 엔드포인트 변경(로컬 테스트용) |
 | `SYNC_OUTBOX_POLL_INTERVAL` | ConfigMap | | `2s` | 처리할 outbox 행이 없을 때 다시 확인하기까지 대기(최소 `100ms`) |
+| `SYNC_STATS_INTERVAL` | ConfigMap | | `30s` | 운영 지표를 DB에서 모으는 주기(최소 `1s`) |
+| `SYNC_CLOUDWATCH_NAMESPACE` | ConfigMap | | 꺼짐 | CloudWatch heartbeat 네임스페이스. 예: `DangUBI/Sync`. 비우면 보내지 않는다 |
+| `SYNC_HEARTBEAT_INTERVAL` | ConfigMap | | `1m` | heartbeat 주기(최소 `10s`) |
+| `AWS_ENDPOINT_URL_CLOUDWATCH` | ConfigMap | | 리전 기본값 | CloudWatch 엔드포인트 변경(로컬 테스트용) |
 
 GitOps·Vault에 필요한 준비:
 
 - **DB 계정**: Sync 전용 PostgreSQL 계정을 만들고 Vault `ubi/sync/postgresql`(`username`, `password`)에 둔다. 권한은 점수·이벤트·`trip`·`outbox` 읽기, `outbox` 상태·재시도 컬럼 갱신, Sync 전용 테이블 4개 읽기·쓰기만 준다. 삭제·DDL 권한은 주지 않는다.
-- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`이다. CloudWatch heartbeat 권한은 해당 기능을 만들 때 더한다.
+- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`, heartbeat를 켤 때 `cloudwatch:PutMetricData`(조건 `cloudwatch:namespace` = 설정한 네임스페이스)이다.
 - **Vault 로그인**: Sync는 정적 Vault 토큰 없이 파드 ServiceAccount로 로그인한다. ESO와 같은 방식이다.
   - ServiceAccount `dangubi-sync`와, 그 토큰을 `audience: vault`로 `VAULT_K8S_TOKEN_FILE`에 마운트하는 projected volume
   - Vault 역할 `auth/kubernetes/role/dangubi-sync`: `bound_service_account_names=dangubi-sync`, `bound_service_account_namespaces=dangubi`, `audience=vault`, 정책 `dangubi-sync-transit`
@@ -304,6 +308,20 @@ GitOps·Vault에 필요한 준비:
   - Transit 키 `vehicle-public-id`(내보내기 불가)
 
 Vault 토큰은 메모리에만 두고 수명의 75%가 지나면 다시 로그인한다. 로그인할 때마다 토큰 파일을 다시 읽어 kubelet이 교체한 토큰을 쓴다. Vault는 차량 연결에만 쓰므로 `/readyz`에 넣지 않는다.
+
+운영 지표: Sync는 `SYNC_STATS_INTERVAL`마다 DB를 한 번 조회해 아래 게이지를 갱신한다(스크레이프마다 조회하지 않는다).
+
+| 메트릭 | 내용 |
+| --- | --- |
+| `dangubi_sync_outbox_pending_rows` | `PENDING` 행 수 |
+| `dangubi_sync_outbox_oldest_pending_age_seconds` | 가장 오래된 `PENDING` 행의 나이(없으면 0) |
+| `dangubi_sync_outbox_failed_rows` | `FAILED` 행 수. 0보다 크면 알람 |
+| `dangubi_sync_link_candidates_remaining` | 자동 배정할 수 있는 차량 수. 0이면 새 연결 요청이 `NO_AVAILABLE_VEHICLE`로 실패한다 |
+| `dangubi_sync_stats_last_success_timestamp_seconds`, `dangubi_sync_stats_errors_total` | 지표 조회 성공 시각·실패 수 |
+| `dangubi_sync_outbox_rows_total{event_type,result}` | 릴레이 처리 결과 |
+| `dangubi_sync_user_events_total{outcome}` | 사용자 이벤트 처리 결과 |
+
+CloudWatch heartbeat: `SYNC_CLOUDWATCH_NAMESPACE`를 설정하면 `SYNC_HEARTBEAT_INTERVAL`마다 `Heartbeat`(1), `OutboxPendingRows`, `OutboxOldestPendingAgeSeconds`, `OutboxFailedRows`를 보낸다. 마지막 지표 조회가 수집 주기의 세 배보다 오래됐으면(DB에 닿지 못함) 보내지 않는다. AWS 쪽 `Heartbeat` 알람은 데이터 없음을 장애로 보도록(`TreatMissingData=breaching`) 두어, 파드·노드·DB·네트워크 어느 쪽이 멈춰도 AWS에서 감지한다.
 
 HTTP 엔드포인트: `/healthz`는 프로세스가 응답하면 200(liveness), `/readyz`는 PostgreSQL Ping이 성공하면 200·실패하면 503(readiness), `/metrics`는 Prometheus 메트릭이다. DB가 내려가도 프로세스는 종료되지 않고 준비 상태만 실패한다.
 
