@@ -72,7 +72,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `created_at` | `TIMESTAMP(3)` | NOT NULL |
 | `updated_at` | `TIMESTAMP(3)` | NOT NULL |
 
-`public_id`는 `vehicle_public_id`와 `vehicle_id`로 연결하므로 이 테이블에 중복 저장하지 않는다. 사용자당 차량이 한 대로 확정되면 `sub`에도 UNIQUE 제약을 둔다. 여러 대로 확정되면 두지 않는다.
+`public_id`는 `vehicle_public_id`와 `vehicle_id`로 연결하므로 이 테이블에 중복 저장하지 않는다. 사용자 한 명이 차량 여러 대를 연결할 수 있으므로 `sub`에는 UNIQUE 제약을 두지 않고, 사용자별 차량 목록 조회를 위해 `sub` 인덱스를 둔다. 차량 재배정은 `vehicle_id` UNIQUE로 계속 막는다.
 
 ### `driving_event` — 개별 발생 기록
 
@@ -130,12 +130,14 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 | 분류 | 조회에 사용할 값 | 프라이빗에서 제외할 값 |
 | --- | --- | --- |
-| 사용자 연결 | `sub`, `publicId`, 연결 시각, 버전 | 가명 VIN |
+| 사용자 연결 | `sub`, `publicId`, 연결 시각, 버전. 차량마다 한 항목(`USER#<sub> / LINK#<publicId>`) | 가명 VIN |
 | 차량 최신 점수 | `publicId`, `reportDate`, `reportId` 버전, `score`, `penalty`, `scoreChange`, `today`, `window` | 가명 VIN, `recentScores` |
 | 날짜별 리포트 이력 | `publicId`, `reportDate`, `reportId`, `score`, `today`, `window` | 가명 VIN, `recentScores` |
 | 개별 이벤트 | `publicId`, 안정적인 이벤트 ID, 유형, 시작·종료 시각, 과속 구간 거리 | 가명 VIN, microtrip 원본 비트마스크 |
 
 최신 점수는 `reportId` 버전 조건으로 오래된 리포트가 새 점수를 덮지 못하게 하고, 이력·개별 이벤트는 안정적인 ID의 조건부 쓰기로 중복 발행을 막는다. 연결 전 리포트·이벤트는 발행하지 않고, 첫 연결 시 과거 기록을 채운다. 프라이빗 DB의 outbox는 성공 시 `PUBLISHED`, 일시적 오류 시 재시도, 영구 오류 또는 재시도 한도 초과 시 `FAILED`와 알람으로 관리한다.
+
+조회 Lambda는 점수·이벤트를 읽기 전에 `USER#<sub> / LINK#<publicId>` 항목이 있는지 확인해, 요청한 사용자에게 연결된 차량인지 검증한다.
 
 현재 Infra의 DynamoDB는 `public_id` 단일 키이므로 이 모델의 `pk`/`sk` 구조, 조회 Lambda, IAM 읽기 권한은 함께 변경해야 한다. Terraform 적용이나 데이터 이전 방식은 아직 확정되지 않았다.
 
@@ -149,7 +151,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 ## 아직 결정할 사항
 
-1. **사용자당 차량 수:** 한 대라면 `vehicle_link.sub` UNIQUE와 `USER#<sub> / LINK`; 여러 대라면 복수 연결을 조회하는 키·API가 필요하다.
+1. ~~**사용자당 차량 수**~~ — 결정: 여러 대. 사용자당 상한을 둘지는 미정.
 2. **차량 후보:** 프라이빗 `trip`에 데이터가 있는 가명 VIN 중 미연결 차량을 고를지, 시뮬레이터 차량 목록을 기준으로 할지.
 3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않는다.
 4. **개별 이벤트 조회 계약:** DynamoDB 이벤트 항목의 정확한 `sk`, 조회 기간, 페이지 크기와 정렬 순서.
