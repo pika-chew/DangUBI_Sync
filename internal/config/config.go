@@ -43,6 +43,7 @@ const (
 	envDynamoDBTable      = "SYNC_DYNAMODB_TABLE"
 	envUserEventsQueueURL = "SYNC_USER_EVENTS_QUEUE_URL"
 	envMaxVehiclesPerUser = "SYNC_MAX_VEHICLES_PER_USER"
+	envOutboxPollInterval = "SYNC_OUTBOX_POLL_INTERVAL"
 	// Vault 비밀값 (ubi/sync/aws)
 	envAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	envAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
@@ -51,6 +52,7 @@ const (
 	defaultShutdownTimeout = 10 * time.Second
 	defaultDBMaxConns      = 4
 	defaultMaxVehicles     = 3
+	defaultOutboxPoll      = 2 * time.Second
 
 	defaultVaultAuthMount    = "kubernetes"
 	defaultVaultRole         = "dangubi-sync"
@@ -75,6 +77,8 @@ type Config struct {
 	DynamoDBTable string
 	// MaxVehiclesPerUser는 사용자당 연결할 수 있는 차량 수 상한이다.
 	MaxVehiclesPerUser int
+	// OutboxPollInterval은 처리할 outbox 행이 없을 때 다시 확인하기까지 기다리는 시간이다.
+	OutboxPollInterval time.Duration
 }
 
 // AWS는 AWS 접속 설정이다. 액세스 키는 GitOps가 Vault ubi/sync/aws에서 주입한다.
@@ -136,6 +140,7 @@ func Load(getenv func(string) string) (Config, error) {
 		LogLevel:           slog.LevelInfo,
 		DB:                 DB{MaxConns: defaultDBMaxConns},
 		MaxVehiclesPerUser: defaultMaxVehicles,
+		OutboxPollInterval: defaultOutboxPoll,
 		Vault: Vault{
 			AuthMount:    defaultVaultAuthMount,
 			Role:         defaultVaultRole,
@@ -244,6 +249,18 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, fmt.Errorf("%s: must be a FIFO queue URL (ending in .fifo)", envUserEventsQueueURL))
 	} else {
 		cfg.UserEventsQueueURL = v
+	}
+
+	if v := get(envOutboxPollInterval); v != "" {
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("%s: %w", envOutboxPollInterval, err))
+		case d < 100*time.Millisecond:
+			errs = append(errs, fmt.Errorf("%s: must be at least 100ms, got %s", envOutboxPollInterval, v))
+		default:
+			cfg.OutboxPollInterval = d
+		}
 	}
 
 	if v := get(envMaxVehiclesPerUser); v != "" {

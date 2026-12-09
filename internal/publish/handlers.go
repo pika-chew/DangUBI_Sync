@@ -47,6 +47,7 @@ func (h *Handlers) Map() map[string]outbox.Handler {
 	return map[string]outbox.Handler{
 		EventVehicleLinked:        outbox.HandlerFunc(h.vehicleLinked),
 		EventVehicleScoreReported: outbox.HandlerFunc(h.scoreReported),
+		EventTripEventsRecorded:   outbox.HandlerFunc(h.tripEventsRecorded),
 	}
 }
 
@@ -85,6 +86,32 @@ func (h *Handlers) scoreReported(ctx context.Context, tx pgx.Tx, row outbox.Row)
 	}
 	if err := h.store.PutLatestScore(ctx, querymodel.NewLatestScoreItem(publicID, report)); err != nil {
 		return outbox.Result{}, err
+	}
+	return outbox.Published(), nil
+}
+
+// tripEventsRecorded는 trip 하나의 개별 운전 이벤트를 쓴다. aggregate_id는 trip.id다.
+// 연결 전 차량이면 SKIPPED로 넘기고, 연결될 때 vehicleLinked가 채운다.
+func (h *Handlers) tripEventsRecorded(ctx context.Context, tx pgx.Tx, row outbox.Row) (outbox.Result, error) {
+	vehicleID, err := querymodel.TripVehicle(ctx, tx, row.AggregateID)
+	if err != nil {
+		return outbox.Result{}, classify(err)
+	}
+	publicID, linked, err := querymodel.LinkedPublicID(ctx, tx, vehicleID)
+	if err != nil {
+		return outbox.Result{}, err
+	}
+	if !linked {
+		return outbox.Skipped(skipNotLinked), nil
+	}
+	events, err := querymodel.EventsForTrip(ctx, tx, row.AggregateID)
+	if err != nil {
+		return outbox.Result{}, err
+	}
+	for _, e := range events {
+		if err := h.store.PutEvent(ctx, querymodel.NewEventItem(publicID, e)); err != nil {
+			return outbox.Result{}, err
+		}
 	}
 	return outbox.Published(), nil
 }

@@ -267,3 +267,19 @@ func TestLoad_사용자당_차량_상한은_기본_3이고_바꿀_수_있다(t *
 		}
 	}
 }
+
+func TestLoad_outbox_확인_주기는_기본_2초이고_바꿀_수_있다(t *testing.T) {
+	cfg, err := Load(validEnv(nil))
+	if err != nil || cfg.OutboxPollInterval != 2*time.Second {
+		t.Fatalf("default = %v, %v", cfg.OutboxPollInterval, err)
+	}
+	cfg, err = Load(validEnv(map[string]string{"SYNC_OUTBOX_POLL_INTERVAL": "500ms"}))
+	if err != nil || cfg.OutboxPollInterval != 500*time.Millisecond {
+		t.Fatalf("custom = %v, %v", cfg.OutboxPollInterval, err)
+	}
+	for _, v := range []string{"abc", "10ms", "-1s"} {
+		if _, err := Load(validEnv(map[string]string{"SYNC_OUTBOX_POLL_INTERVAL": v})); err == nil || !strings.Contains(err.Error(), "SYNC_OUTBOX_POLL_INTERVAL") {
+			t.Errorf("%q: err = %v", v, err)
+		}
+	}
+}

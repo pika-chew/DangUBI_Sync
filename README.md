@@ -251,6 +251,8 @@ Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`)
 
 처리기의 DB 쓰기는 savepoint 안에서 하므로, 처리가 실패하면 그 쓰기만 되돌리고 재시도 상태는 남긴다.
 
+종료 신호를 받으면 잡고 있던 행을 마저 처리한 뒤 멈춘다. 그 전에 파드가 강제 종료되면 트랜잭션이 되돌려져 행은 `PENDING`으로 남고, 다음 실행에서 다시 처리한다. 쓰기가 모두 조건부라 일부 항목을 이미 썼어도 결과가 같다.
+
 현재 Infra의 DynamoDB는 `public_id` 단일 키이므로 이 모델의 `pk`/`sk` 구조, 조회 Lambda, IAM 읽기 권한은 함께 변경해야 한다. `user-events.fifo`·DLQ, 가입 트리거 Lambda, 차량 등록 API도 Infra에 아직 없다.
 
 ## 운영과 검증 목표
@@ -289,6 +291,7 @@ Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`)
 | `AWS_ENDPOINT_URL_SQS` | ConfigMap | | 리전 기본값 | SQS 엔드포인트 변경(로컬 테스트용) |
 | `SYNC_DYNAMODB_TABLE` | ConfigMap | O | | 조회 모델 테이블 이름(`pk`·`sk` 문자열 키) |
 | `AWS_ENDPOINT_URL_DYNAMODB` | ConfigMap | | 리전 기본값 | DynamoDB 엔드포인트 변경(로컬 테스트용) |
+| `SYNC_OUTBOX_POLL_INTERVAL` | ConfigMap | | `2s` | 처리할 outbox 행이 없을 때 다시 확인하기까지 대기(최소 `100ms`) |
 
 GitOps·Vault에 필요한 준비:
 

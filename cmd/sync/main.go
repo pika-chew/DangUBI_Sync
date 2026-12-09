@@ -19,8 +19,11 @@ import (
 	"github.com/pika-chew/DangUBI_Sync/internal/awsclient"
 	"github.com/pika-chew/DangUBI_Sync/internal/config"
 	"github.com/pika-chew/DangUBI_Sync/internal/health"
+	"github.com/pika-chew/DangUBI_Sync/internal/outbox"
 	"github.com/pika-chew/DangUBI_Sync/internal/postgres"
 	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
+	"github.com/pika-chew/DangUBI_Sync/internal/publish"
+	"github.com/pika-chew/DangUBI_Sync/internal/querymodel"
 	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
 	"github.com/pika-chew/DangUBI_Sync/internal/vault"
 	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
@@ -112,6 +115,10 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 		awsclient.SQS(cfg.AWS), cfg.UserEventsQueueURL,
 		userevent.NewProcessor(pool, linker), logger.With("component", "user-events"), reg)
 
+	writer := querymodel.NewWriter(awsclient.DynamoDB(cfg.AWS), cfg.DynamoDBTable)
+	relay := outbox.NewRelay(pool, publish.NewHandlers(writer).Map(), cfg.OutboxPollInterval,
+		logger.With("component", "outbox-relay"), reg)
+
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.HTTPAddr, err)
@@ -122,8 +129,8 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 		"postgres": pool.Ping,
 	})
 
-	// 헬스 서버와 컨슈머는 함께 돌고, 종료 신호나 한쪽의 오류로 함께 멈춘다.
-	// 컨슈머는 받은 메시지를 마저 처리한 뒤 돌아오고, 그다음 DB 풀을 닫는다.
+	// 헬스 서버, 컨슈머, 릴레이는 함께 돌고, 종료 신호나 하나의 오류로 함께 멈춘다.
+	// 컨슈머와 릴레이는 잡은 메시지·행을 마저 처리한 뒤 돌아오고, 그다음 DB 풀을 닫는다.
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		if err := srv.Serve(gctx, ln, cfg.ShutdownTimeout); err != nil {
@@ -134,6 +141,10 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 	g.Go(func() error {
 		logger.Info("user event consumer started")
 		return consumer.Run(gctx)
+	})
+	g.Go(func() error {
+		logger.Info("outbox relay started")
+		return relay.Run(gctx)
 	})
 	if err := g.Wait(); err != nil {
 		return err

@@ -103,8 +103,10 @@ func TestRun_DB가_없어도_뜨고_readyz만_실패하며_종료_신호에_정�
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return after cancel")
 	}
-	if !strings.Contains(logs.String(), "user event consumer started") {
-		t.Errorf("consumer did not start:\n%s", logs)
+	for _, msg := range []string{"user event consumer started", "outbox relay started"} {
+		if !strings.Contains(logs.String(), msg) {
+			t.Errorf("missing %q:\n%s", msg, logs)
+		}
 	}
 	if !strings.Contains(logs.String(), "shutdown complete") {
 		t.Errorf("missing shutdown log:\n%s", logs)
