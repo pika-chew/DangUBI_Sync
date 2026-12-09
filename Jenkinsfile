@@ -178,6 +178,7 @@ pipeline {
         // PostgreSQL 통합 테스트 (-tags integration). 운영과 같은 메이저 버전의 PostgreSQL을 CI 네트워크에 띄우고
         // Go 컨테이너가 네트워크 별칭으로 접속한다. 테스트는 각자 새 데이터베이스를 만들어 CronJob 스키마 사본을 적용한다.
         // 비밀번호는 빌드마다 새로 만들고, 컨테이너는 단계가 끝나면 withRun이 지운다.
+        // 단위 테스트는 Test 단계에서 이미 돌았으므로 여기서는 통합 테스트만 실행한다 (실행 목록은 reports/integration-tests.txt).
         stage('Integration Test') {
             steps {
                 script {
@@ -210,7 +211,25 @@ pipeline {
                                             [ -n "$ready" ] || { echo "DynamoDB Local이 60초 안에 준비되지 않음"; exit 1; }
                                             export SYNC_TEST_DATABASE_URL="postgres://postgres:${PG_PASSWORD}@${PG_ALIAS}:5432/postgres?sslmode=disable"
                                             export SYNC_TEST_DYNAMODB_ENDPOINT="http://${DDB_ALIAS}:8000"
-                                            go run "$GOTESTSUM_PKG" --junitfile "$REPORT_DIR/junit-integration.xml" -- -tags integration -race -count=1 ./...
+
+                                            # -tags integration은 태그 없는 단위 테스트도 같이 컴파일·실행하므로, Test 단계에서 돈 단위 테스트를
+                                            # 다시 돌리지 않도록 통합 테스트만 고른다. 통합 테스트 파일이 있는 패키지에서
+                                            # 태그를 켰을 때만 보이는 테스트 이름(go test -list 차이)을 -run에 넘긴다.
+                                            # (-list는 테스트를 실행하지 않는다. TestMain이 생기면 -list에서도 실행되니 주의)
+                                            pkgs=$(grep -rl --include='*_integration_test.go' '^//go:build integration' . | xargs -n1 dirname | sort -u)
+                                            [ -n "$pkgs" ] || { echo "통합 테스트 파일을 찾지 못함"; exit 1; }
+                                            # sh에는 pipefail이 없어서, 컴파일 오류가 파이프에 묻히지 않도록 목록을 파일로 먼저 받는다
+                                            list_dir=$(mktemp -d)
+                                            go test -list . $pkgs > "$list_dir/unit.out"
+                                            go test -tags integration -list . $pkgs > "$list_dir/all.out"
+                                            grep '^Test' "$list_dir/unit.out" | sort -u > "$list_dir/unit.txt" || true
+                                            grep '^Test' "$list_dir/all.out" | sort -u | comm -13 "$list_dir/unit.txt" - > "$REPORT_DIR/integration-tests.txt"
+                                            [ -s "$REPORT_DIR/integration-tests.txt" ] || { echo "통합 테스트 이름을 찾지 못함"; exit 1; }
+                                            echo "통합 테스트 $(wc -l < "$REPORT_DIR/integration-tests.txt")개 (패키지: $(echo $pkgs))"
+
+                                            go run "$GOTESTSUM_PKG" --junitfile "$REPORT_DIR/junit-integration.xml" -- \
+                                                -tags integration -race -count=1 \
+                                                -run "^($(paste -sd'|' "$REPORT_DIR/integration-tests.txt"))$" $pkgs
                                         '''
                                     }
                                 }
