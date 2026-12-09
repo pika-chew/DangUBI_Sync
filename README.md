@@ -363,6 +363,21 @@ kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin link --sub <s
 
 **연결은 되돌릴 수 없다.** 해제 명령은 두지 않는다. 시연을 다시 하려면 새 계정을 쓴다. 출력에 가명 VIN이 나오지만 프라이빗 쪽 정보이며 AWS로 나가는 데이터에는 들어가지 않는다.
 
+### SQS 없이 사용자 이벤트 넣기 (개발자 테스트용)
+
+SQS 큐나 가입 Lambda가 없어도 가입 → 차량 연결 → DynamoDB 발행 흐름을 끝까지 확인할 때 쓴다.
+
+```sh
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin signup [--sub <sub>]
+kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin request-link --sub <sub>
+```
+
+- `signup`: `USER_CREATED`를 처리한다. `--sub`를 비우면 새 UUID를 만들어 출력한다.
+- `request-link`: `VEHICLE_LINK_REQUESTED`를 처리한다. 자동 배정 규칙대로 차량을 고르고, 연결된 차량 목록을 출력한다. 실패하면 사유(`NO_AVAILABLE_VEHICLE` 등)와 함께 오류로 끝난다.
+- 두 명령 모두 SQS 메시지와 같은 형식의 본문(`eventId`는 `admin-<UUID>`)을 만들어 컨슈머와 같은 처리기로 처리한다. `user_event_inbox`, `app_user`, `vehicle_link`, outbox 기록이 SQS로 받은 것과 똑같이 남고, 처리 결과는 감사 로그에 남는다. SQS 수신·삭제 단계만 건너뛴다.
+- 연결 뒤에는 실행 중인 Sync 릴레이가 outbox `VEHICLE_LINKED`를 발행한다. `SYNC_OUTBOX_POLL_INTERVAL` 안에 DynamoDB에 `USER#<sub>` 연결 항목과 그 차량의 과거 리포트·이벤트가 생긴다.
+- 실제 Cognito에 없는 `sub`로 만든 사용자는 Cognito 대조를 켜면 "DB에만 있음"으로 잡힌다. 이렇게 만든 연결도 되돌릴 수 없으므로 실제 사용자가 쓸 차량이 줄어든다.
+
 ## 개발과 테스트
 
 ```sh

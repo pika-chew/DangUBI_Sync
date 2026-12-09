@@ -74,9 +74,11 @@ func runAdmin(ctx context.Context, args []string, getenv func(string) string, ou
 		return fmt.Errorf("vault: %w", err)
 	}
 
+	linker := vehiclelink.NewLinker(publicid.NewService(vaultClient), cfg.MaxVehiclesPerUser)
 	r := &admin.Runner{
 		DB:     pool,
-		Linker: vehiclelink.NewLinker(publicid.NewService(vaultClient), cfg.MaxVehiclesPerUser),
+		Linker: linker,
+		Events: userevent.NewProcessor(pool, linker),
 		Out:    out,
 		Logger: logger,
 	}

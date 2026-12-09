@@ -16,6 +16,7 @@ import (
 	"github.com/pika-chew/DangUBI_Sync/internal/postgres"
 	"github.com/pika-chew/DangUBI_Sync/internal/postgres/pgtest"
 	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
+	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
 	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
 )
 
@@ -55,9 +56,11 @@ func newEnv(t *testing.T, trips map[string]int) *env {
 		}
 	}
 	e := &env{pool: pool, out: &bytes.Buffer{}, logs: &bytes.Buffer{}}
+	linker := vehiclelink.NewLinker(publicid.NewService(fakeHMAC{}), 3)
 	e.r = &admin.Runner{
 		DB:     pool,
-		Linker: vehiclelink.NewLinker(publicid.NewService(fakeHMAC{}), 3),
+		Linker: linker,
+		Events: userevent.NewProcessor(pool, linker),
 		Out:    e.out,
 		Logger: slog.New(slog.NewJSONHandler(e.logs, nil)),
 	}
@@ -184,5 +187,75 @@ func TestLinks_연결이_없으면_빈_목록이다(t *testing.T) {
 	}
 	if !strings.Contains(e.out.String(), "0 vehicle(s) linked") {
 		t.Errorf("output:\n%s", e.out.String())
+	}
+}
+
+func (e *env) count(t *testing.T, sql string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := e.pool.QueryRow(context.Background(), sql, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestSignup_SQS와_같은_처리기로_사용자를_만들고_inbox에_남긴다(t *testing.T) {
+	e := newEnv(t, nil)
+	if err := e.run(t, "signup", "--sub", userA); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.out.String(), "USER_CREATED: sub="+userA) || !strings.Contains(e.out.String(), "outcome=processed") {
+		t.Errorf("output:\n%s", e.out.String())
+	}
+	if e.count(t, `SELECT count(*) FROM app_user WHERE sub = $1`, userA) != 1 {
+		t.Error("app_user missing")
+	}
+	if e.count(t, `SELECT count(*) FROM user_event_inbox WHERE sub = $1 AND event_type = 'USER_CREATED' AND event_id LIKE 'admin-%'`, userA) != 1 {
+		t.Error("inbox row missing")
+	}
+	// 같은 사용자를 다시 만들어도 오류가 아니다(이벤트 id가 새로 생기므로 inbox에는 하나 더 남는다).
+	if err := e.run(t, "signup", "--sub", userA); err != nil {
+		t.Fatalf("second signup: %v", err)
+	}
+}
+
+func TestSignup_sub를_비우면_새로_만든다(t *testing.T) {
+	e := newEnv(t, nil)
+	if err := e.run(t, "signup"); err != nil {
+		t.Fatal(err)
+	}
+	if e.count(t, `SELECT count(*) FROM app_user`) != 1 {
+		t.Errorf("output:\n%s", e.out.String())
+	}
+}
+
+func TestRequestLink_자동_배정으로_연결하고_outbox를_남긴다(t *testing.T) {
+	e := newEnv(t, map[string]int{"VIN-A": 1, "VIN-B": 5})
+	if err := e.run(t, "signup", "--sub", userA); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.run(t, "request-link", "--sub", userA); err != nil {
+		t.Fatal(err)
+	}
+	out := e.out.String()
+	if !strings.Contains(out, "outcome=processed") || !strings.Contains(out, "VIN-B") || !strings.Contains(out, "1 vehicle(s) linked") {
+		t.Errorf("output:\n%s", out)
+	}
+	if e.count(t, `SELECT count(*) FROM outbox WHERE event_type = 'VEHICLE_LINKED' AND status = 'PENDING'`) != 1 {
+		t.Error("outbox row missing")
+	}
+	if !strings.Contains(e.logs.String(), `"msg":"admin user event processed"`) {
+		t.Errorf("audit log missing:\n%s", e.logs.String())
+	}
+}
+
+func TestRequestLink_남은_차량이_없으면_사유와_함께_오류다(t *testing.T) {
+	e := newEnv(t, nil)
+	err := e.run(t, "request-link", "--sub", userA)
+	if err == nil || !strings.Contains(err.Error(), "NO_AVAILABLE_VEHICLE") {
+		t.Fatalf("err = %v", err)
+	}
+	if e.count(t, `SELECT count(*) FROM user_event_inbox WHERE result = 'LINK_FAILED'`) != 1 {
+		t.Error("LINK_FAILED inbox row missing")
 	}
 }
