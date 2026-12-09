@@ -71,4 +71,5 @@ code review: rename outbox status constants
 - 커밋 메시지는 위 커밋 규칙을 따르고, 여러 단위를 한 커밋에 몰아넣지 않는다.
 - 자동으로 하는 것은 커밋까지다. 푸시는 사용자가 요청했을 때만 하고, PR은 위 PR 규칙대로 푸시에 이어서 만든다.
 - 코드 스타일은 Notion 페이지에 아직 정해진 내용이 없다. 정해지기 전까지는 주변 코드의 스타일을 따르고, 같은 Go 서비스인 DangUBI_Collector의 구조(헬스 서버, Dockerfile, Jenkinsfile)를 참고한다. Collector는 레포 밖이라 읽기 전에 사용자에게 확인받는다.
+- Sync 레포에는 DDL·마이그레이션을 두지 않는다. 스키마는 CronJob 레포에서만 바꾸고, Sync는 만들어진 테이블을 읽고 쓰는 전달 역할만 한다. 스키마 변경이 필요하면 CronJob 작업으로 사용자에게 알린다.
 - 설계 기준은 `README.md`의 데이터 계약이다. 구현하며 계약이 바뀌면 README도 같은 단위에서 고친다.

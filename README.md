@@ -39,7 +39,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 ## PostgreSQL 스키마 변경안
 
-기존 `trip`, `trip_microtrip`, `score_segment`, `trip_score_metric`, `vehicle_score_report`의 컬럼과 점수 산식은 변경하지 않는다. 새 테이블과 확장할 `outbox`는 CronJob의 기존 스키마 적용 경로와 정합성을 맞춰야 한다. 시각 컬럼은 기존 DB와 같이 `TIMESTAMP(3)`에 UTC를 저장한다.
+기존 `trip`, `trip_microtrip`, `score_segment`, `trip_score_metric`, `vehicle_score_report`의 컬럼과 점수 산식은 변경하지 않는다. 새 테이블과 확장할 `outbox`의 DDL은 모두 CronJob 저장소의 스키마 적용 경로에서만 관리한다. Sync 저장소에는 DDL·마이그레이션을 두지 않고, Sync는 이미 만들어진 테이블을 읽고 쓰는 전달 역할만 한다. 시각 컬럼은 기존 DB와 같이 `TIMESTAMP(3)`에 UTC를 저장한다.
 
 ### `app_user` — Cognito 사용자
 
@@ -122,7 +122,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 기존 `UNIQUE(aggregate_type, aggregate_id, event_type)`를 유지한다. `TRIP_EVENTS_RECORDED`는 개별 이벤트마다 한 행이 아니라 점수 계산을 완료한 **trip당 한 행**을 만든다. Sync가 해당 trip의 `driving_event`들을 읽어 발행한다. 기존 `TRIP_STARTED`와 `TRIP_COMPLETED`는 trip 생성·종료 신호이며 개별 운전 이벤트가 아니다.
 
-기존 운영 DB에 `outbox`가 이미 있으므로 `CREATE TABLE IF NOT EXISTS`만으로 새 컬럼이 생기지 않는다. 구현 시 기존 행에도 적용되는 재실행 가능한 `ALTER TABLE` 마이그레이션을 작성한다.
+기존 운영 DB에 `outbox`가 이미 있으므로 `CREATE TABLE IF NOT EXISTS`만으로 새 컬럼이 생기지 않는다. CronJob 저장소에 기존 행에도 적용되는 재실행 가능한 `ALTER TABLE` 마이그레이션을 작성한다.
 
 ## DynamoDB 전송 계약 초안
 
@@ -151,7 +151,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 1. **사용자당 차량 수:** 한 대라면 `vehicle_link.sub` UNIQUE와 `USER#<sub> / LINK`; 여러 대라면 복수 연결을 조회하는 키·API가 필요하다.
 2. **차량 후보:** 프라이빗 `trip`에 데이터가 있는 가명 VIN 중 미연결 차량을 고를지, 시뮬레이터 차량 목록을 기준으로 할지.
-3. **DDL 적용 위치:** CronJob의 `trip-schema-postgresql.sql`과 GitOps `db-init`을 사용할지, Sync 저장소의 별도 마이그레이션을 사용할지.
+3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않는다.
 4. **개별 이벤트 조회 계약:** DynamoDB 이벤트 항목의 정확한 `sk`, 조회 기간, 페이지 크기와 정렬 순서.
 5. **과속 구간 경계:** 연속 과속 microtrip 사이의 허용 간격과 `ended_at` 표시 규칙. 점수용 과속거리 합계와의 일치 여부는 반드시 검증한다.
 6. **DynamoDB 기존 테이블 전환:** 현재 `public_id` 단일 키 테이블에서 `pk`/`sk` 조회 모델로 옮기는 순서와 기존 데이터 처리.
