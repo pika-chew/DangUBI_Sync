@@ -296,11 +296,13 @@ Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`)
 | `SYNC_CLOUDWATCH_NAMESPACE` | ConfigMap | | 꺼짐 | CloudWatch heartbeat 네임스페이스. 예: `DangUBI/Sync`. 비우면 보내지 않는다 |
 | `SYNC_HEARTBEAT_INTERVAL` | ConfigMap | | `1m` | heartbeat 주기(최소 `10s`) |
 | `AWS_ENDPOINT_URL_CLOUDWATCH` | ConfigMap | | 리전 기본값 | CloudWatch 엔드포인트 변경(로컬 테스트용) |
+| `SYNC_COGNITO_USER_POOL_ID` | ConfigMap | | 꺼짐 | Cognito 사용자 대조 대상 풀. 비우면 대조하지 않는다 |
+| `SYNC_COGNITO_RECONCILE_INTERVAL` | ConfigMap | | `1h` | Cognito 사용자 대조 주기(최소 `1m`) |
 
 GitOps·Vault에 필요한 준비:
 
 - **DB 계정**: Sync 전용 PostgreSQL 계정을 만들고 Vault `ubi/sync/postgresql`(`username`, `password`)에 둔다. 권한은 점수·이벤트·`trip`·`outbox` 읽기, `outbox` 상태·재시도 컬럼 갱신, Sync 전용 테이블 4개 읽기·쓰기만 준다. 삭제·DDL 권한은 주지 않는다.
-- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`, heartbeat를 켤 때 `cloudwatch:PutMetricData`(조건 `cloudwatch:namespace` = 설정한 네임스페이스)이다.
+- **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`, heartbeat를 켤 때 `cloudwatch:PutMetricData`(조건 `cloudwatch:namespace` = 설정한 네임스페이스), 사용자 대조를 켤 때 해당 사용자 풀의 `cognito-idp:ListUsers`이다.
 - **Vault 로그인**: Sync는 정적 Vault 토큰 없이 파드 ServiceAccount로 로그인한다. ESO와 같은 방식이다.
   - ServiceAccount `dangubi-sync`와, 그 토큰을 `audience: vault`로 `VAULT_K8S_TOKEN_FILE`에 마운트하는 projected volume
   - Vault 역할 `auth/kubernetes/role/dangubi-sync`: `bound_service_account_names=dangubi-sync`, `bound_service_account_namespaces=dangubi`, `audience=vault`, 정책 `dangubi-sync-transit`
@@ -322,6 +324,8 @@ Vault 토큰은 메모리에만 두고 수명의 75%가 지나면 다시 로그�
 | `dangubi_sync_user_events_total{outcome}` | 사용자 이벤트 처리 결과 |
 
 CloudWatch heartbeat: `SYNC_CLOUDWATCH_NAMESPACE`를 설정하면 `SYNC_HEARTBEAT_INTERVAL`마다 `Heartbeat`(1), `OutboxPendingRows`, `OutboxOldestPendingAgeSeconds`, `OutboxFailedRows`를 보낸다. 마지막 지표 조회가 수집 주기의 세 배보다 오래됐으면(DB에 닿지 못함) 보내지 않는다. AWS 쪽 `Heartbeat` 알람은 데이터 없음을 장애로 보도록(`TreatMissingData=breaching`) 두어, 파드·노드·DB·네트워크 어느 쪽이 멈춰도 AWS에서 감지한다.
+
+Cognito 사용자 대조: `SYNC_COGNITO_USER_POOL_ID`를 설정하면 주기마다 Cognito 사용자의 `sub`와 `app_user`를 비교해 `dangubi_sync_reconcile_missing_in_db_users`(Cognito에만 있음, 가입 이벤트 유실 의심)와 `dangubi_sync_reconcile_missing_in_cognito_users`(DB에만 있음)를 내보내고, 어긋나면 해당 `sub`를 최대 20개까지 경고 로그에 남긴다. 보고만 하고 고치지 않는다. 가입 확인 전(`UNCONFIRMED`) 사용자와 15분 안에 만든 사용자는 이벤트가 아직 오지 않았을 수 있어 빼고 센다. Cognito에는 `sub` 속성만 요청하며 이메일·Username은 받거나 기록하지 않는다.
 
 HTTP 엔드포인트: `/healthz`는 프로세스가 응답하면 200(liveness), `/readyz`는 PostgreSQL Ping이 성공하면 200·실패하면 503(readiness), `/metrics`는 Prometheus 메트릭이다. DB가 내려가도 프로세스는 종료되지 않고 준비 상태만 실패한다.
 

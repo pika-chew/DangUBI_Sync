@@ -310,3 +310,20 @@ func TestLoad_운영_지표와_heartbeat_설정(t *testing.T) {
 		}
 	}
 }
+
+func TestLoad_Cognito_대조_설정(t *testing.T) {
+	cfg, err := Load(validEnv(nil))
+	if err != nil || cfg.CognitoUserPoolID != "" || cfg.ReconcileInterval != time.Hour {
+		t.Fatalf("defaults = %q %v %v", cfg.CognitoUserPoolID, cfg.ReconcileInterval, err)
+	}
+	cfg, err = Load(validEnv(map[string]string{
+		"SYNC_COGNITO_USER_POOL_ID": "ap-northeast-2_abc", "SYNC_COGNITO_RECONCILE_INTERVAL": "30m",
+	}))
+	if err != nil || cfg.CognitoUserPoolID != "ap-northeast-2_abc" || cfg.ReconcileInterval != 30*time.Minute {
+		t.Fatalf("custom = %q %v %v", cfg.CognitoUserPoolID, cfg.ReconcileInterval, err)
+	}
+	if _, err := Load(validEnv(map[string]string{"SYNC_COGNITO_RECONCILE_INTERVAL": "5s"})); err == nil ||
+		!strings.Contains(err.Error(), "SYNC_COGNITO_RECONCILE_INTERVAL") {
+		t.Errorf("err = %v", err)
+	}
+}

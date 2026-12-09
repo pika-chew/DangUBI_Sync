@@ -24,6 +24,7 @@ import (
 	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
 	"github.com/pika-chew/DangUBI_Sync/internal/publish"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel"
+	"github.com/pika-chew/DangUBI_Sync/internal/reconcile"
 	"github.com/pika-chew/DangUBI_Sync/internal/stats"
 	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
 	"github.com/pika-chew/DangUBI_Sync/internal/vault"
@@ -128,6 +129,12 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 			cfg.HeartbeatInterval, 3*cfg.StatsInterval, logger.With("component", "heartbeat"), reg)
 	}
 
+	var reconciler *reconcile.Reconciler
+	if cfg.CognitoUserPoolID != "" {
+		reconciler = reconcile.New(awsclient.Cognito(cfg.AWS), cfg.CognitoUserPoolID, pool, cfg.ReconcileInterval,
+			logger.With("component", "reconcile"), reg)
+	}
+
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.HTTPAddr, err)
@@ -163,6 +170,14 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 		})
 	} else {
 		logger.Info("cloudwatch heartbeat disabled", "reason", "SYNC_CLOUDWATCH_NAMESPACE is empty")
+	}
+	if reconciler != nil {
+		g.Go(func() error {
+			logger.Info("cognito reconciliation started")
+			return reconciler.Run(gctx)
+		})
+	} else {
+		logger.Info("cognito reconciliation disabled", "reason", "SYNC_COGNITO_USER_POOL_ID is empty")
 	}
 	if err := g.Wait(); err != nil {
 		return err

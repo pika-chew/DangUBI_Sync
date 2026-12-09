@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
+	"github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 
@@ -48,4 +49,9 @@ func CloudWatch(cfg config.AWS) *cloudwatch.Client {
 			o.BaseEndpoint = aws.String(cfg.CloudWatchEndpoint)
 		}
 	})
+}
+
+// Cognito는 Cognito 사용자 풀 클라이언트를 만든다. 이 시점에는 AWS에 접속하지 않는다.
+func Cognito(cfg config.AWS) *cognitoidentityprovider.Client {
+	return cognitoidentityprovider.NewFromConfig(Config(cfg))
 }

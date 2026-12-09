@@ -48,6 +48,8 @@ const (
 	envCloudWatchNS       = "SYNC_CLOUDWATCH_NAMESPACE"
 	envHeartbeatInterval  = "SYNC_HEARTBEAT_INTERVAL"
 	envCloudWatchEndpoint = "AWS_ENDPOINT_URL_CLOUDWATCH"
+	envCognitoUserPoolID  = "SYNC_COGNITO_USER_POOL_ID"
+	envReconcileInterval  = "SYNC_COGNITO_RECONCILE_INTERVAL"
 	// Vault 비밀값 (ubi/sync/aws)
 	envAWSAccessKeyID     = "AWS_ACCESS_KEY_ID"
 	envAWSSecretAccessKey = "AWS_SECRET_ACCESS_KEY"
@@ -59,6 +61,7 @@ const (
 	defaultOutboxPoll      = 2 * time.Second
 	defaultStatsInterval   = 30 * time.Second
 	defaultHeartbeat       = time.Minute
+	defaultReconcile       = time.Hour
 
 	defaultVaultAuthMount    = "kubernetes"
 	defaultVaultRole         = "dangubi-sync"
@@ -91,6 +94,10 @@ type Config struct {
 	CloudWatchNamespace string
 	// HeartbeatInterval은 CloudWatch heartbeat 주기다.
 	HeartbeatInterval time.Duration
+	// CognitoUserPoolID가 비어 있으면 Cognito 사용자 대조를 하지 않는다.
+	CognitoUserPoolID string
+	// ReconcileInterval은 Cognito 사용자 대조 주기다.
+	ReconcileInterval time.Duration
 }
 
 // AWS는 AWS 접속 설정이다. 액세스 키는 GitOps가 Vault ubi/sync/aws에서 주입한다.
@@ -157,6 +164,7 @@ func Load(getenv func(string) string) (Config, error) {
 		OutboxPollInterval: defaultOutboxPoll,
 		StatsInterval:      defaultStatsInterval,
 		HeartbeatInterval:  defaultHeartbeat,
+		ReconcileInterval:  defaultReconcile,
 		Vault: Vault{
 			AuthMount:    defaultVaultAuthMount,
 			Role:         defaultVaultRole,
@@ -286,7 +294,9 @@ func Load(getenv func(string) string) (Config, error) {
 	minDuration(envOutboxPollInterval, 100*time.Millisecond, &cfg.OutboxPollInterval)
 	minDuration(envStatsInterval, time.Second, &cfg.StatsInterval)
 	minDuration(envHeartbeatInterval, 10*time.Second, &cfg.HeartbeatInterval)
+	minDuration(envReconcileInterval, time.Minute, &cfg.ReconcileInterval)
 	cfg.CloudWatchNamespace = get(envCloudWatchNS)
+	cfg.CognitoUserPoolID = get(envCognitoUserPoolID)
 
 	if v := get(envMaxVehiclesPerUser); v != "" {
 		n, err := strconv.Atoi(v)
