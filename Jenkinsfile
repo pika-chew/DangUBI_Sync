@@ -153,7 +153,7 @@ pipeline {
             post { failure { recordFailedStage() } }
         }
 
-        // 단위 테스트는 SQS·DynamoDB·Vault를 가짜 구현으로 대신해서 외부 인프라가 필요 없다
+        // 단위 테스트는 SQS·DynamoDB·CloudWatch·Cognito를 가짜 구현으로 대신해서 외부 인프라가 필요 없다
         stage('Test') {
             steps {
                 withGo {

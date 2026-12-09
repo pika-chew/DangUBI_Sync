@@ -119,7 +119,7 @@ func (l *Linker) link(ctx context.Context, tx pgx.Tx, sub, requestedVehicle stri
 		return Result{Failure: failure}, err
 	}
 
-	// Vault 호출이 있을 수 있다. 실패하면 일시적 오류로 올려 전체를 롤백한다.
+	// 실패하면 일시적 오류로 올려 전체를 롤백한다.
 	pid, err := l.issuer.Issue(ctx, tx, vehicleID)
 	if err != nil {
 		return Result{}, fmt.Errorf("issue public id: %w", err)

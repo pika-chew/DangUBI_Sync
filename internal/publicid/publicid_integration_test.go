@@ -1,14 +1,13 @@
 //go:build integration
 
-package publicid_test
+package publicid
 
 import (
+	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"errors"
+	"io"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,37 +15,16 @@ import (
 
 	"github.com/pika-chew/DangUBI_Sync/internal/postgres"
 	"github.com/pika-chew/DangUBI_Sync/internal/postgres/pgtest"
-	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
 )
 
-// fakeHMAC는 Vault Transit을 대신한다. 키 버전을 바꾸면 같은 입력에도 다른 값을 낸다.
-type fakeHMAC struct {
-	version atomic.Int32
-	calls   atomic.Int32
-	err     error
-	fixed   []byte // 설정하면 입력과 상관없이 이 값을 낸다(충돌 재현용)
-	delay   time.Duration
-}
+// repeatReader는 같은 바이트를 계속 낸다(충돌 재현용).
+type repeatReader struct{ b byte }
 
-func newFakeHMAC() *fakeHMAC {
-	f := &fakeHMAC{}
-	f.version.Store(1)
-	return f
-}
-
-func (f *fakeHMAC) HMAC(_ context.Context, input []byte) (int, []byte, error) {
-	f.calls.Add(1)
-	time.Sleep(f.delay)
-	if f.err != nil {
-		return 0, nil, f.err
+func (r repeatReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = r.b
 	}
-	v := int(f.version.Load())
-	if f.fixed != nil {
-		return v, f.fixed, nil
-	}
-	m := hmac.New(sha256.New, []byte{byte(v)})
-	m.Write(input)
-	return v, m.Sum(nil), nil
+	return len(p), nil
 }
 
 func newPool(t *testing.T) *pgxpool.Pool {
@@ -68,18 +46,17 @@ func countRows(t *testing.T, pool *pgxpool.Pool) int {
 	return n
 }
 
-func TestIssue_처음이면_Vault로_만들어_키_버전과_함께_저장한다(t *testing.T) {
+func TestIssue_처음이면_난수로_만들어_key_version_0으로_저장한다(t *testing.T) {
 	pool := newPool(t)
-	h := newFakeHMAC()
-	s := publicid.NewService(h)
+	s := NewService()
 	ctx := context.Background()
 
 	id, err := s.Issue(ctx, pool, "VIN-PSEUDO-0042")
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	if len(id.Value) != 43 || id.KeyVersion != 1 {
-		t.Errorf("id = %+v, want 43 chars and key version 1", id)
+	if len(id.Value) != 43 || id.KeyVersion != RandomKeyVersion {
+		t.Errorf("id = %+v, want 43 chars and key version 0", id)
 	}
 
 	var stored string
@@ -90,7 +67,7 @@ func TestIssue_처음이면_Vault로_만들어_키_버전과_함께_저장한다
 	).Scan(&stored, &version, &createdAt); err != nil {
 		t.Fatal(err)
 	}
-	if stored != id.Value || version != 1 {
+	if stored != id.Value || version != 0 {
 		t.Errorf("stored = %s v%d, returned %+v", stored, version, id)
 	}
 	if d := time.Since(createdAt); d < -time.Minute || d > time.Minute {
@@ -98,16 +75,16 @@ func TestIssue_처음이면_Vault로_만들어_키_버전과_함께_저장한다
 	}
 }
 
-func TestIssue_이미_저장된_값은_Vault를_부르지_않고_재사용한다(t *testing.T) {
+func TestIssue_이미_저장된_값은_새로_만들지_않고_재사용한다(t *testing.T) {
 	pool := newPool(t)
-	h := newFakeHMAC()
-	s := publicid.NewService(h)
+	s := NewService()
 	ctx := context.Background()
 
 	first, err := s.Issue(ctx, pool, "VIN-1")
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.random = errReader{} // 다시 만들려고 하면 실패한다
 	second, err := s.Issue(ctx, pool, "VIN-1")
 	if err != nil {
 		t.Fatal(err)
@@ -115,65 +92,46 @@ func TestIssue_이미_저장된_값은_Vault를_부르지_않고_재사용한다
 	if first != second {
 		t.Errorf("first %+v != second %+v", first, second)
 	}
-	if got := h.calls.Load(); got != 1 {
-		t.Errorf("vault calls = %d, want 1", got)
-	}
 }
 
-func TestIssue_키를_교체해도_기존_차량은_예전_값을_쓰고_새_차량만_새_버전으로_만든다(t *testing.T) {
+func TestIssue_차량마다_다른_값을_만든다(t *testing.T) {
 	pool := newPool(t)
-	h := newFakeHMAC()
-	s := publicid.NewService(h)
-	ctx := context.Background()
-
-	before, err := s.Issue(ctx, pool, "VIN-OLD")
+	s := NewService()
+	a, err := s.Issue(context.Background(), pool, "VIN-A")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.version.Store(2) // Vault에서 transit 키를 rotate한 상황
-
-	after, err := s.Issue(ctx, pool, "VIN-OLD")
+	b, err := s.Issue(context.Background(), pool, "VIN-B")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after != before || after.KeyVersion != 1 {
-		t.Errorf("existing vehicle changed: before %+v, after %+v", before, after)
-	}
-
-	fresh, err := s.Issue(ctx, pool, "VIN-NEW")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fresh.KeyVersion != 2 {
-		t.Errorf("new vehicle key version = %d, want 2", fresh.KeyVersion)
+	if a.Value == b.Value {
+		t.Errorf("same public id for different vehicles: %s", a.Value)
 	}
 }
 
 func TestIssue_같은_차량을_동시에_요청해도_한_값만_저장되고_모두_그_값을_받는다(t *testing.T) {
 	pool := newPool(t)
-	h := newFakeHMAC()
-	h.delay = 20 * time.Millisecond // 모두 Find에서 "없음"을 보고 Vault로 가게 한다
-	s := publicid.NewService(h)
+	s := NewService()
 	ctx := context.Background()
 
 	const n = 8
-	results := make([]publicid.PublicID, n)
+	results := make([]PublicID, n)
 	errs := make([]error, n)
 	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
+	start := make(chan struct{})
+	for i := range n {
 		wg.Add(1)
-		go func(i int) {
+		go func() {
 			defer wg.Done()
-			// 중간에 키를 바꿔 서로 다른 후보 값이 경쟁하게 한다.
-			if i == n/2 {
-				h.version.Store(2)
-			}
+			<-start
 			results[i], errs[i] = s.Issue(ctx, pool, "VIN-RACE")
-		}(i)
+		}()
 	}
+	close(start)
 	wg.Wait()
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if errs[i] != nil {
 			t.Fatalf("goroutine %d: %v", i, errs[i])
 		}
@@ -186,12 +144,14 @@ func TestIssue_같은_차량을_동시에_요청해도_한_값만_저장되고_�
 	}
 }
 
-func TestIssue_Vault_오류면_아무것도_저장하지_않고_오류를_돌려준다(t *testing.T) {
-	pool := newPool(t)
-	h := newFakeHMAC()
-	h.err = errors.New("vault unavailable")
-	s := publicid.NewService(h)
+type errReader struct{}
 
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("entropy unavailable") }
+
+func TestIssue_난수를_읽지_못하면_아무것도_저장하지_않고_오류를_돌려준다(t *testing.T) {
+	pool := newPool(t)
+	s := NewService()
+	s.random = errReader{}
 	if _, err := s.Issue(context.Background(), pool, "VIN-1"); err == nil {
 		t.Fatal("expected error")
 	}
@@ -200,18 +160,36 @@ func TestIssue_Vault_오류면_아무것도_저장하지_않고_오류를_돌려
 	}
 }
 
-func TestIssue_다른_차량과_공개ID가_겹치면_저장하지_않고_ErrCollision을_돌려준다(t *testing.T) {
+func TestIssue_다른_차량과_값이_겹치면_새_난수로_다시_시도한다(t *testing.T) {
 	pool := newPool(t)
-	h := newFakeHMAC()
-	h.fixed = make([]byte, 32)
-	s := publicid.NewService(h)
+	s := NewService()
+	ctx := context.Background()
+	s.random = repeatReader{0}
+	if _, err := s.Issue(ctx, pool, "VIN-A"); err != nil {
+		t.Fatal(err)
+	}
+	// 첫 32바이트는 VIN-A와 같은 값, 그다음은 다른 값
+	s.random = io.MultiReader(bytes.NewReader(make([]byte, randomBytes)), repeatReader{1})
+	b, err := s.Issue(ctx, pool, "VIN-B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, _, _ := s.Find(ctx, pool, "VIN-A"); a.Value == b.Value {
+		t.Errorf("collision stored: %s", b.Value)
+	}
+}
+
+func TestIssue_계속_겹치면_저장하지_않고_ErrCollision을_돌려준다(t *testing.T) {
+	pool := newPool(t)
+	s := NewService()
+	s.random = repeatReader{0}
 	ctx := context.Background()
 
 	if _, err := s.Issue(ctx, pool, "VIN-A"); err != nil {
 		t.Fatal(err)
 	}
 	_, err := s.Issue(ctx, pool, "VIN-B")
-	if !errors.Is(err, publicid.ErrCollision) {
+	if !errors.Is(err, ErrCollision) {
 		t.Fatalf("err = %v, want ErrCollision", err)
 	}
 	if got := countRows(t, pool); got != 1 {
@@ -221,7 +199,7 @@ func TestIssue_다른_차량과_공개ID가_겹치면_저장하지_않고_ErrCol
 
 func TestIssue_트랜잭션_안에서도_쓸_수_있다(t *testing.T) {
 	pool := newPool(t)
-	s := publicid.NewService(newFakeHMAC())
+	s := NewService()
 	ctx := context.Background()
 
 	tx, err := pool.Begin(ctx)
