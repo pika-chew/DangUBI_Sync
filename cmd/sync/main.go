@@ -16,6 +16,7 @@ import (
 
 	"github.com/pika-chew/DangUBI_Sync/internal/config"
 	"github.com/pika-chew/DangUBI_Sync/internal/health"
+	"github.com/pika-chew/DangUBI_Sync/internal/postgres"
 )
 
 func main() {
@@ -43,13 +44,22 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
+	// 풀은 접속하지 않고 만들어진다. DB가 내려가 있어도 프로세스는 떠 있고 /readyz만 실패한다.
+	pool, err := postgres.NewPool(ctx, cfg.DB)
+	if err != nil {
+		return fmt.Errorf("postgres: %w", err)
+	}
+	defer pool.Close()
+
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.HTTPAddr, err)
 	}
 	logger.Info("health server started", "addr", ln.Addr().String())
 
-	srv := health.NewServer(reg, nil)
+	srv := health.NewServer(reg, map[string]health.Check{
+		"postgres": pool.Ping,
+	})
 	if err := srv.Serve(ctx, ln, cfg.ShutdownTimeout); err != nil {
 		return fmt.Errorf("health server: %w", err)
 	}

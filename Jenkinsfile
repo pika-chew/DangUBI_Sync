@@ -1,14 +1,14 @@
 // DangUBI Sync CI/CD 파이프라인 (Multibranch Pipeline + GitHub Branch Source)
 //
 // 실행 범위 (팀 컨벤션: 작업 브랜치 → develop PR, develop → main)
-//   - PR                    : Secret Scan → Lint → Test → Build → SCA
+//   - PR                    : Secret Scan → Lint → Test → Integration Test → Build → SCA
 //   - main 머지             : 위 단계 + Image Build & Scan → Push to GHCR → Update GitOps
 //
 // [중요]
 // 어떤 브랜치/PR에서 빌드가 시작될지는 이 파일이 아니라 Jenkins Multibranch Job의
 // Branch Sources 설정이 정한다. 브랜치는 main만, PR은 "타깃과 머지한 상태"로 탐색하도록 설정한다.
 // (develop·main 어느 쪽을 타깃으로 한 PR이든 같은 검사를 한다)
-// (작업 브랜치 push마다 빌드가 돌지 않게 하고, PR 빌드는 main에 머지됐을 때의 코드를 검사한다)
+// (작업 브랜치 push마다 빌드가 돌지 않게 하고, PR 빌드는 타깃 브랜치에 머지됐을 때의 코드를 검사한다)
 //
 // 빌드 구조
 //   Dockerfile이 멀티스테이지로 직접 컴파일한다 (golang 빌드 스테이지 → scratch 실행 이미지로 바이너리만 복사).
@@ -85,6 +85,8 @@ pipeline {
         GOTESTSUM_PKG   = 'gotest.tools/gotestsum@v1.13.0'
         DOCKER_IMAGE    = 'docker:27.3.1-cli'
         TRIVY_IMAGE     = 'aquasec/trivy:0.58.1'
+        // 통합 테스트용. 운영 PostgreSQL(GitOps postgresql-cluster.yaml, 18.x)과 같은 메이저 버전
+        PG_IMAGE        = 'postgres:18-alpine'
         GITLEAKS_IMAGE  = 'zricethezav/gitleaks:v8.21.2'
     }
 
@@ -161,6 +163,51 @@ pipeline {
                     script {
                         // 실패 알림에 붙일 테스트 개수 (컴파일 실패 등으로 결과 파일이 없으면 null)
                         def result = junit allowEmptyResults: true, testResults: "${env.REPORT_DIR}/junit.xml"
+                        if (result) {
+                            env.TEST_FAIL_COUNT = result.failCount.toString()
+                            env.TEST_TOTAL_COUNT = result.totalCount.toString()
+                        }
+                    }
+                }
+                failure { recordFailedStage() }
+            }
+        }
+
+        // PostgreSQL 통합 테스트 (-tags integration). 운영과 같은 메이저 버전의 PostgreSQL을 CI 네트워크에 띄우고
+        // Go 컨테이너가 네트워크 별칭으로 접속한다. 테스트는 각자 새 데이터베이스를 만들어 CronJob 스키마 사본을 적용한다.
+        // 비밀번호는 빌드마다 새로 만들고, 컨테이너는 단계가 끝나면 withRun이 지운다.
+        stage('Integration Test') {
+            steps {
+                script {
+                    def pgAlias = "sync-it-pg-" + env.BUILD_TAG.toLowerCase().replaceAll(/[^a-z0-9-]/, '-')
+                    def pgPassword = java.util.UUID.randomUUID().toString().replace('-', '')
+                    withEnv(["PG_ALIAS=${pgAlias}", "PG_PASSWORD=${pgPassword}"]) {
+                        docker.image(env.PG_IMAGE).withRun("--network ${env.CI_NETWORK} --network-alias ${pgAlias} -e POSTGRES_PASSWORD=\"\$PG_PASSWORD\"") { pg ->
+                            withEnv(["PG_CONTAINER=${pg.id}"]) {
+                                withDocker {
+                                    sh '''
+                                        for i in $(seq 1 60); do
+                                            docker exec "$PG_CONTAINER" pg_isready -U postgres -h 127.0.0.1 > /dev/null 2>&1 && exit 0
+                                            sleep 1
+                                        done
+                                        echo "PostgreSQL이 60초 안에 준비되지 않음"; exit 1
+                                    '''
+                                }
+                                withGo {
+                                    sh '''
+                                        export SYNC_TEST_DATABASE_URL="postgres://postgres:${PG_PASSWORD}@${PG_ALIAS}:5432/postgres?sslmode=disable"
+                                        go run "$GOTESTSUM_PKG" --junitfile "$REPORT_DIR/junit-integration.xml" -- -tags integration -race -count=1 ./...
+                                    '''
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            post {
+                always {
+                    script {
+                        def result = junit allowEmptyResults: true, testResults: "${env.REPORT_DIR}/junit-integration.xml"
                         if (result) {
                             env.TEST_FAIL_COUNT = result.failCount.toString()
                             env.TEST_TOTAL_COUNT = result.totalCount.toString()
@@ -452,6 +499,13 @@ def failureDetail() {
                 detail = "테스트 ${env.TEST_FAIL_COUNT}개 실패 / 전체 ${env.TEST_TOTAL_COUNT}개 (${buildLink('testReport/', '테스트 결과')})"
             } else {
                 detail = "테스트 결과 없음 (컴파일 오류, data race 등)"
+            }
+            break
+        case 'Integration Test':
+            if (env.TEST_FAIL_COUNT && env.TEST_FAIL_COUNT != '0') {
+                detail = "통합 테스트 ${env.TEST_FAIL_COUNT}개 실패 / 전체 ${env.TEST_TOTAL_COUNT}개 (${buildLink('testReport/', '테스트 결과')})"
+            } else {
+                detail = "통합 테스트 결과 없음 (PostgreSQL 기동 실패, 컴파일 오류 등)"
             }
             break
         case 'Secret Scan':

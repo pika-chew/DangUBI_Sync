@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -27,19 +31,58 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func TestRun_종료_신호를_받으면_정상_종료한다(t *testing.T) {
-	env := map[string]string{"HTTP_ADDR": "127.0.0.1:0"}
+// unreachableDBEnv는 닫힌 포트를 가리키는 DB 설정이다. 풀은 만들어지지만 Ping은 실패한다.
+func unreachableDBEnv() map[string]string {
+	return map[string]string{
+		"HTTP_ADDR":        "127.0.0.1:0",
+		"SYNC_DB_URL":      "postgres://127.0.0.1:1/ubi?sslmode=disable",
+		"SYNC_DB_USER":     "sync",
+		"SYNC_DB_PASSWORD": "pw",
+	}
+}
+
+// waitForAddr는 "health server started" 로그에서 서버 주소를 꺼낸다.
+func waitForAddr(t *testing.T, logs *syncBuffer) string {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sc := bufio.NewScanner(strings.NewReader(logs.String()))
+		for sc.Scan() {
+			var line struct {
+				Msg  string `json:"msg"`
+				Addr string `json:"addr"`
+			}
+			if json.Unmarshal(sc.Bytes(), &line) == nil && line.Msg == "health server started" {
+				return line.Addr
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("server did not start, logs:\n%s", logs)
+	return ""
+}
+
+func TestRun_DB가_없어도_뜨고_readyz만_실패하며_종료_신호에_정상_종료한다(t *testing.T) {
+	env := unreachableDBEnv()
 	logs := &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, func(k string) string { return env[k] }, logs) }()
 
-	deadline := time.Now().Add(3 * time.Second)
-	for !strings.Contains(logs.String(), "health server started") {
-		if time.Now().After(deadline) {
-			t.Fatalf("server did not start, logs:\n%s", logs)
+	addr := waitForAddr(t, logs)
+	for path, want := range map[string]int{
+		"/healthz": http.StatusOK,
+		"/readyz":  http.StatusServiceUnavailable,
+	} {
+		resp, err := http.Get("http://" + addr + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
 		}
-		time.Sleep(10 * time.Millisecond)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET %s = %d, want %d", path, resp.StatusCode, want)
+		}
 	}
 
 	cancel()
@@ -48,7 +91,7 @@ func TestRun_종료_신호를_받으면_정상_종료한다(t *testing.T) {
 		if err != nil {
 			t.Fatalf("run returned %v, want nil", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return after cancel")
 	}
 	if !strings.Contains(logs.String(), "shutdown complete") {
@@ -57,7 +100,8 @@ func TestRun_종료_신호를_받으면_정상_종료한다(t *testing.T) {
 }
 
 func TestRun_설정이_잘못되면_시작하지_않는다(t *testing.T) {
-	env := map[string]string{"SHUTDOWN_TIMEOUT": "abc"}
+	env := unreachableDBEnv()
+	env["SHUTDOWN_TIMEOUT"] = "abc"
 	err := run(context.Background(), func(k string) string { return env[k] }, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "load config") {
 		t.Fatalf("err = %v, want load config error", err)

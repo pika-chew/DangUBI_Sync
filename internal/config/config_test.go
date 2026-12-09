@@ -1,18 +1,29 @@
 package config
 
 import (
+	"bytes"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
 )
 
-func envOf(m map[string]string) func(string) string {
+// validEnv는 필수값만 채운 환경이다. 테스트마다 필요한 값을 덮어쓴다.
+func validEnv(overrides map[string]string) func(string) string {
+	m := map[string]string{
+		"SYNC_DB_URL":      "postgres://db.example:5432/ubi?sslmode=disable",
+		"SYNC_DB_USER":     "sync",
+		"SYNC_DB_PASSWORD": "s3cr3t-pw",
+	}
+	for k, v := range overrides {
+		m[k] = v
+	}
 	return func(k string) string { return m[k] }
 }
 
 func TestLoad_값이_없으면_기본값을_쓴다(t *testing.T) {
-	cfg, err := Load(envOf(nil))
+	cfg, err := Load(validEnv(nil))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -25,13 +36,20 @@ func TestLoad_값이_없으면_기본값을_쓴다(t *testing.T) {
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("LogLevel = %s, want INFO", cfg.LogLevel)
 	}
+	if cfg.DB.MaxConns != 4 {
+		t.Errorf("DB.MaxConns = %d, want 4", cfg.DB.MaxConns)
+	}
+	if cfg.DB.User != "sync" || cfg.DB.Password.Reveal() != "s3cr3t-pw" {
+		t.Errorf("DB credentials not loaded: user=%q", cfg.DB.User)
+	}
 }
 
 func TestLoad_환경변수로_값을_바꾼다(t *testing.T) {
-	cfg, err := Load(envOf(map[string]string{
-		"HTTP_ADDR":        ":9090",
-		"SHUTDOWN_TIMEOUT": "30s",
-		"LOG_LEVEL":        "debug",
+	cfg, err := Load(validEnv(map[string]string{
+		"HTTP_ADDR":         ":9090",
+		"SHUTDOWN_TIMEOUT":  "30s",
+		"LOG_LEVEL":         "debug",
+		"SYNC_DB_MAX_CONNS": "8",
 	}))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -45,17 +63,21 @@ func TestLoad_환경변수로_값을_바꾼다(t *testing.T) {
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("LogLevel = %s", cfg.LogLevel)
 	}
+	if cfg.DB.MaxConns != 8 {
+		t.Errorf("DB.MaxConns = %d", cfg.DB.MaxConns)
+	}
 }
 
 func TestLoad_잘못된_값은_모두_모아_오류로_돌려준다(t *testing.T) {
-	_, err := Load(envOf(map[string]string{
-		"SHUTDOWN_TIMEOUT": "abc",
-		"LOG_LEVEL":        "loud",
+	_, err := Load(validEnv(map[string]string{
+		"SHUTDOWN_TIMEOUT":  "abc",
+		"LOG_LEVEL":         "loud",
+		"SYNC_DB_MAX_CONNS": "0",
 	}))
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	for _, key := range []string{"SHUTDOWN_TIMEOUT", "LOG_LEVEL"} {
+	for _, key := range []string{"SHUTDOWN_TIMEOUT", "LOG_LEVEL", "SYNC_DB_MAX_CONNS"} {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("error %q does not mention %s", err, key)
 		}
@@ -64,8 +86,67 @@ func TestLoad_잘못된_값은_모두_모아_오류로_돌려준다(t *testing.T
 
 func TestLoad_종료_대기시간은_양수여야_한다(t *testing.T) {
 	for _, v := range []string{"0s", "-1s"} {
-		if _, err := Load(envOf(map[string]string{"SHUTDOWN_TIMEOUT": v})); err == nil {
+		if _, err := Load(validEnv(map[string]string{"SHUTDOWN_TIMEOUT": v})); err == nil {
 			t.Errorf("SHUTDOWN_TIMEOUT=%s: expected error", v)
+		}
+	}
+}
+
+func TestLoad_DB_필수값이_없으면_시작하지_않는다(t *testing.T) {
+	_, err := Load(validEnv(map[string]string{
+		"SYNC_DB_URL":      "",
+		"SYNC_DB_USER":     "",
+		"SYNC_DB_PASSWORD": "",
+	}))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, key := range []string{"SYNC_DB_URL", "SYNC_DB_USER", "SYNC_DB_PASSWORD"} {
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("error %q does not mention %s", err, key)
+		}
+	}
+}
+
+func TestLoad_DB_URL에_계정정보가_있으면_거부하고_오류에_원문을_넣지_않는다(t *testing.T) {
+	for _, u := range []string{
+		"postgres://sync:leaked-pw@db:5432/ubi",
+		"postgres://db:5432/ubi?user=sync&password=leaked-pw",
+	} {
+		_, err := Load(validEnv(map[string]string{"SYNC_DB_URL": u}))
+		if err == nil {
+			t.Errorf("%s: expected error", u)
+			continue
+		}
+		if strings.Contains(err.Error(), "leaked-pw") {
+			t.Errorf("error leaks password: %v", err)
+		}
+	}
+}
+
+func TestLoad_DB_URL은_postgres_형식이어야_한다(t *testing.T) {
+	for _, u := range []string{"mysql://db:3306/ubi", "postgres:///ubi", "jdbc:postgresql://db:5432/ubi"} {
+		if _, err := Load(validEnv(map[string]string{"SYNC_DB_URL": u})); err == nil {
+			t.Errorf("%s: expected error", u)
+		}
+	}
+}
+
+func TestSecret_출력과_로그에_값이_드러나지_않는다(t *testing.T) {
+	cfg, err := Load(validEnv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logs, nil)).Info("config", "db", cfg.DB, "password", cfg.DB.Password)
+	outputs := []string{
+		fmt.Sprintf("%v %+v %#v %s", cfg, cfg, cfg, cfg.DB.Password),
+		logs.String(),
+	}
+	for _, out := range outputs {
+		if strings.Contains(out, "s3cr3t-pw") {
+			t.Errorf("secret leaked: %s", out)
 		}
 	}
 }

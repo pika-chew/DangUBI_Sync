@@ -149,11 +149,38 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 - 파드 강제 종료, AWS 연결 차단, 릴레이 동시 실행, DynamoDB 재구축을 장애 검증 시나리오로 둔다.
 - 기술 기반은 Go, `pgx/v5`, AWS SDK for Go v2, Prometheus client, Collector와 같은 멀티 스테이지 `scratch` 이미지와 `USER 65532`다.
 
+## 실행 설정
+
+설정은 모두 환경변수로 받는다. GitOps가 일반값은 ConfigMap으로, 비밀값은 Vault → External Secrets → Secret으로 만들어 `envFrom`으로 주입한다. Secret의 키 이름을 환경변수 이름 그대로 쓴다. 비밀값은 일반값 변수에 섞지 않으며, `SYNC_DB_URL`에 계정 정보가 들어 있으면 Sync는 시작하지 않는다.
+
+| 변수 | 주입 | 필수 | 기본값 | 내용 |
+| --- | --- | --- | --- | --- |
+| `SYNC_DB_URL` | ConfigMap | O | | 계정 정보 없는 접속 주소. 예: `postgres://dangubi-postgresql-rw.dangubi-data.svc.cluster.local:5432/ubi` |
+| `SYNC_DB_MAX_CONNS` | ConfigMap | | `4` | 연결 풀 최대 크기 |
+| `SYNC_DB_USER` | Vault | O | | PostgreSQL 계정 |
+| `SYNC_DB_PASSWORD` | Vault | O | | PostgreSQL 비밀번호 |
+| `HTTP_ADDR` | ConfigMap | | `:8080` | 헬스·메트릭 서버 주소 |
+| `SHUTDOWN_TIMEOUT` | ConfigMap | | `10s` | 종료 신호 후 최대 대기 시간 |
+| `LOG_LEVEL` | ConfigMap | | `info` | `debug` / `info` / `warn` / `error` |
+
+GitOps 쪽 Vault 경로는 기존 워크로드와 같은 형식으로 `ubi/sync/postgresql`(`username`, `password`)을 쓴다. 이후 단위에서 AWS·Vault Transit 설정이 더해지면 이 표에 추가한다.
+
+HTTP 엔드포인트: `/healthz`는 프로세스가 응답하면 200(liveness), `/readyz`는 PostgreSQL Ping이 성공하면 200·실패하면 503(readiness), `/metrics`는 Prometheus 메트릭이다. DB가 내려가도 프로세스는 종료되지 않고 준비 상태만 실패한다.
+
+## 개발과 테스트
+
+```sh
+go test -race ./...                 # 단위 테스트 (외부 인프라 불필요)
+scripts/test-integration.sh         # PostgreSQL 18 컨테이너를 띄워 통합 테스트(-tags integration) 실행
+```
+
+통합 테스트는 `internal/postgres/pgtest/schema.sql`(CronJob 스키마 사본)을 테스트마다 새 데이터베이스에 적용한다. CronJob 스키마가 바뀌면 사본을 다시 복사하고 파일 첫 줄의 커밋 해시를 갱신한다.
+
 ## 아직 결정할 사항
 
 1. ~~**사용자당 차량 수**~~ — 결정: 여러 대, 사용자당 상한 3대(설정값).
 2. **차량 후보:** 프라이빗 `trip`에 데이터가 있는 가명 VIN 중 미연결 차량을 고를지, 시뮬레이터 차량 목록을 기준으로 할지.
-3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않는다.
+3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않고, 통합 테스트용 사본만 둔다.
 4. **개별 이벤트 조회 계약:** DynamoDB 이벤트 항목의 정확한 `sk`, 조회 기간, 페이지 크기와 정렬 순서.
 5. **과속 구간 경계:** 연속 과속 microtrip 사이의 허용 간격과 `ended_at` 표시 규칙. 점수용 과속거리 합계와의 일치 여부는 반드시 검증한다.
 6. **DynamoDB 기존 테이블 전환:** 현재 `public_id` 단일 키 테이블에서 `pk`/`sk` 조회 모델로 옮기는 순서와 기존 데이터 처리.
