@@ -17,6 +17,8 @@ import (
 	"github.com/pika-chew/DangUBI_Sync/internal/config"
 	"github.com/pika-chew/DangUBI_Sync/internal/health"
 	"github.com/pika-chew/DangUBI_Sync/internal/postgres"
+	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
+	"github.com/pika-chew/DangUBI_Sync/internal/vault"
 )
 
 func main() {
@@ -50,6 +52,15 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 		return fmt.Errorf("postgres: %w", err)
 	}
 	defer pool.Close()
+
+	// Vault에도 이 시점에는 접속하지 않는다. CA 파일 같은 설정 오류만 시작할 때 잡는다.
+	// Vault는 차량 연결 때만 쓰므로 /readyz에 넣지 않는다. Vault가 내려가도 outbox 발행은 계속된다.
+	vaultClient, err := vault.New(cfg.Vault)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	// 차량 연결(SQS 컨슈머)에서 쓴다.
+	_ = publicid.NewService(vaultClient)
 
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {

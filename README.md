@@ -16,7 +16,7 @@ AWS와의 통신은 프라이빗 Pod가 시작하는 아웃바운드 HTTPS + Sig
 ## 식별자와 데이터 경계
 
 - 프라이빗 DB의 차량 식별자는 가명 VIN(`vehicle_id`)이다. AWS의 기존 raw 데이터에는 이 가명 VIN이 이미 존재한다.
-- **고객 조회용 DynamoDB와 API 응답에는 가명 VIN을 넣지 않는다.** Sync가 차량 연결 시 Vault Transit `transit/hmac/vehicle-public-id`로 공개 ID를 만들고 `vehicle_public_id`에 저장한다. 저장된 공개 ID는 HMAC 키 교체 후에도 재사용한다.
+- **고객 조회용 DynamoDB와 API 응답에는 가명 VIN을 넣지 않는다.** Sync가 차량 연결 시 Vault Transit `transit/hmac/vehicle-public-id`로 공개 ID를 만들고 `vehicle_public_id`에 저장한다. 공개 ID는 HMAC-SHA256 결과를 URL에 안전한 base64(패딩 없음)로 바꾼 43자 문자열이며, Vault 응답의 키 버전을 `key_version`에 함께 저장한다. 저장된 공개 ID는 HMAC 키 교체 후에도 재사용한다.
 - 프라이빗 DB에 `sub ↔ vehicle_id ↔ public_id` 대응이 남고, 조회 모델에는 `sub ↔ publicId`와 `publicId ↔ 조회 데이터`만 남는다. raw 데이터와 고객 조회 데이터의 접근 권한은 별도로 관리한다.
 - 차량은 평생 한 사용자에게만 연결된다. `vehicle_link.vehicle_id`의 전체 UNIQUE 제약으로 재배정을 막는다.
 - 차량 첫 연결 시 이미 만들어진 점수 리포트와 개별 이벤트 기록도 조회 모델로 채운다.
@@ -162,8 +162,24 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `HTTP_ADDR` | ConfigMap | | `:8080` | 헬스·메트릭 서버 주소 |
 | `SHUTDOWN_TIMEOUT` | ConfigMap | | `10s` | 종료 신호 후 최대 대기 시간 |
 | `LOG_LEVEL` | ConfigMap | | `info` | `debug` / `info` / `warn` / `error` |
+| `VAULT_ADDR` | ConfigMap | O | | Vault 주소, https만 허용. 예: `https://172.16.20.30:8200` |
+| `VAULT_CACERT` | ConfigMap | | 시스템 루트 | Vault 서버 인증서를 검증할 CA 파일 경로. Vault CA(공개 인증서)를 ConfigMap으로 마운트한다 |
+| `VAULT_K8S_AUTH_MOUNT` | ConfigMap | | `kubernetes` | Vault Kubernetes 인증 마운트 |
+| `VAULT_K8S_ROLE` | ConfigMap | | `dangubi-sync` | Vault Kubernetes 인증 역할 |
+| `VAULT_K8S_TOKEN_FILE` | 파드 볼륨 | | `/var/run/secrets/vault/token` | `audience: vault`로 발급한 projected ServiceAccount 토큰 |
+| `VAULT_TRANSIT_MOUNT` | ConfigMap | | `transit` | Transit 엔진 마운트 |
+| `VAULT_TRANSIT_KEY` | ConfigMap | | `vehicle-public-id` | 공개 ID HMAC 키 |
 
-GitOps 쪽 Vault 경로는 기존 워크로드와 같은 형식으로 `ubi/sync/postgresql`(`username`, `password`)을 쓴다. 이후 단위에서 AWS·Vault Transit 설정이 더해지면 이 표에 추가한다.
+GitOps·Vault에 필요한 준비:
+
+- **DB 계정**: Sync 전용 PostgreSQL 계정을 만들고 Vault `ubi/sync/postgresql`(`username`, `password`)에 둔다. 권한은 점수·이벤트·`trip`·`outbox` 읽기, `outbox` 상태·재시도 컬럼 갱신, Sync 전용 테이블 4개 읽기·쓰기만 준다. 삭제·DDL 권한은 주지 않는다.
+- **Vault 로그인**: Sync는 정적 Vault 토큰 없이 파드 ServiceAccount로 로그인한다. ESO와 같은 방식이다.
+  - ServiceAccount `dangubi-sync`와, 그 토큰을 `audience: vault`로 `VAULT_K8S_TOKEN_FILE`에 마운트하는 projected volume
+  - Vault 역할 `auth/kubernetes/role/dangubi-sync`: `bound_service_account_names=dangubi-sync`, `bound_service_account_namespaces=dangubi`, `audience=vault`, 정책 `dangubi-sync-transit`
+  - Vault 정책 `dangubi-sync-transit`: `path "transit/hmac/vehicle-public-id/*" { capabilities = ["update"] }`만 허용한다. 키 읽기·내보내기·교체는 허용하지 않는다. Sync는 알고리즘을 고정한 경로(`.../sha2-256`)로 호출한다.
+  - Transit 키 `vehicle-public-id`(내보내기 불가)
+
+Vault 토큰은 메모리에만 두고 수명의 75%가 지나면 다시 로그인한다. 로그인할 때마다 토큰 파일을 다시 읽어 kubelet이 교체한 토큰을 쓴다. Vault는 차량 연결에만 쓰므로 `/readyz`에 넣지 않는다.
 
 HTTP 엔드포인트: `/healthz`는 프로세스가 응답하면 200(liveness), `/readyz`는 PostgreSQL Ping이 성공하면 200·실패하면 503(readiness), `/metrics`는 Prometheus 메트릭이다. DB가 내려가도 프로세스는 종료되지 않고 준비 상태만 실패한다.
 

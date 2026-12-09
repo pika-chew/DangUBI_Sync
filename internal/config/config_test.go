@@ -15,6 +15,7 @@ func validEnv(overrides map[string]string) func(string) string {
 		"SYNC_DB_URL":      "postgres://db.example:5432/ubi?sslmode=disable",
 		"SYNC_DB_USER":     "sync",
 		"SYNC_DB_PASSWORD": "s3cr3t-pw",
+		"VAULT_ADDR":       "https://vault.example:8200",
 	}
 	for k, v := range overrides {
 		m[k] = v
@@ -147,6 +148,55 @@ func TestSecret_출력과_로그에_값이_드러나지_않는다(t *testing.T) 
 	for _, out := range outputs {
 		if strings.Contains(out, "s3cr3t-pw") {
 			t.Errorf("secret leaked: %s", out)
+		}
+	}
+}
+
+func TestLoad_Vault_기본값은_GitOps_설정과_맞춘다(t *testing.T) {
+	cfg, err := Load(validEnv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Vault{
+		Addr:         "https://vault.example:8200",
+		AuthMount:    "kubernetes",
+		Role:         "dangubi-sync",
+		TokenFile:    "/var/run/secrets/vault/token",
+		TransitMount: "transit",
+		TransitKey:   "vehicle-public-id",
+	}
+	if cfg.Vault != want {
+		t.Errorf("Vault = %+v, want %+v", cfg.Vault, want)
+	}
+}
+
+func TestLoad_Vault_설정을_환경변수로_바꾼다(t *testing.T) {
+	cfg, err := Load(validEnv(map[string]string{
+		"VAULT_CACERT":         "/etc/vault/ca.crt",
+		"VAULT_K8S_ROLE":       "other-role",
+		"VAULT_K8S_AUTH_MOUNT": "k8s",
+		"VAULT_K8S_TOKEN_FILE": "/tmp/token",
+		"VAULT_TRANSIT_MOUNT":  "transit2",
+		"VAULT_TRANSIT_KEY":    "other-key",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := cfg.Vault
+	if v.CACertFile != "/etc/vault/ca.crt" || v.Role != "other-role" || v.AuthMount != "k8s" ||
+		v.TokenFile != "/tmp/token" || v.TransitMount != "transit2" || v.TransitKey != "other-key" {
+		t.Errorf("Vault = %+v", v)
+	}
+}
+
+func TestLoad_Vault_주소는_필수이고_https만_받는다(t *testing.T) {
+	for _, addr := range []string{"", "http://vault:8200", "https://", "https://token@vault:8200", "vault:8200"} {
+		_, err := Load(validEnv(map[string]string{"VAULT_ADDR": addr}))
+		if err == nil || !strings.Contains(err.Error(), "VAULT_ADDR") {
+			t.Errorf("VAULT_ADDR=%q: err = %v, want VAULT_ADDR error", addr, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "token@") {
+			t.Errorf("error echoes address: %v", err)
 		}
 	}
 }

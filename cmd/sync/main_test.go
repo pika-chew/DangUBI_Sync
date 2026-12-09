@@ -38,6 +38,7 @@ func unreachableDBEnv() map[string]string {
 		"SYNC_DB_URL":      "postgres://127.0.0.1:1/ubi?sslmode=disable",
 		"SYNC_DB_USER":     "sync",
 		"SYNC_DB_PASSWORD": "pw",
+		"VAULT_ADDR":       "https://127.0.0.1:1",
 	}
 }
 
