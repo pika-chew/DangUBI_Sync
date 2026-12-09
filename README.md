@@ -124,22 +124,109 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 
 기존 운영 DB에 `outbox`가 이미 있으므로 `CREATE TABLE IF NOT EXISTS`만으로 새 컬럼이 생기지 않는다. CronJob 저장소에 기존 행에도 적용되는 재실행 가능한 `ALTER TABLE` 마이그레이션을 작성한다.
 
-## DynamoDB 전송 계약 초안
+## 메시지 계약
 
-조회 테이블은 `pk`/`sk`로 사용자 연결, 차량 최신 점수, 리포트 이력, 개별 이벤트를 구분한다. 아래는 항목 분류이며 이벤트 키와 조회 기간·페이지네이션은 구현 전에 확정한다.
+시각은 모두 UTC, RFC 3339, 밀리초 포함 문자열(`2026-12-09T10:00:00.000Z`)이다. 가명 VIN(`vehicle_id`)은 어느 메시지에도 넣지 않는다.
 
-| 분류 | 조회에 사용할 값 | 프라이빗에서 제외할 값 |
+### SQS `user-events.fifo` — 들어오는 요청 (AWS → Sync)
+
+가입과 차량 등록은 별도 이벤트로 받는다. 가입만으로는 차량을 연결하지 않고, 앱에서 차량 등록을 요청할 때마다 1대씩 연결한다.
+
+```json
+{
+  "version": 1,
+  "eventId": "0b6c2f0e-6a7e-4c1a-9a51-2a3f6f4d9e10",
+  "eventType": "USER_CREATED",
+  "sub": "3f1c9a2e-5b7d-4e8f-a1c2-6d9e0f1a2b3c",
+  "occurredAt": "2026-12-09T10:00:00.000Z"
+}
+```
+
+| 필드 | 타입 | 규칙 |
 | --- | --- | --- |
-| 사용자 연결 | `sub`, `publicId`, 연결 시각, 버전. 차량마다 한 항목(`USER#<sub> / LINK#<publicId>`) | 가명 VIN |
-| 차량 최신 점수 | `publicId`, `reportDate`, `reportId` 버전, `score`, `penalty`, `scoreChange`, `today`, `window` | 가명 VIN, `recentScores` |
-| 날짜별 리포트 이력 | `publicId`, `reportDate`, `reportId`, `score`, `today`, `window` | 가명 VIN, `recentScores` |
-| 개별 이벤트 | `publicId`, 안정적인 이벤트 ID, 유형, 시작·종료 시각, 과속 구간 거리 | 가명 VIN, microtrip 원본 비트마스크 |
+| `version` | number | 필수, `1`. 모르는 버전은 형식 오류 |
+| `eventId` | string | 필수, 보내는 Lambda가 만든 UUID(최대 128자). `user_event_inbox` PK |
+| `eventType` | string | 필수, `USER_CREATED` / `VEHICLE_LINK_REQUESTED` |
+| `sub` | string | 필수, Cognito 사용자 UUID |
+| `occurredAt` | string | 필수, 요청 발생 시각. 기록·추적용 |
 
-최신 점수는 `reportId` 버전 조건으로 오래된 리포트가 새 점수를 덮지 못하게 하고, 이력·개별 이벤트는 안정적인 ID의 조건부 쓰기로 중복 발행을 막는다. 연결 전 리포트·이벤트는 발행하지 않고, 첫 연결 시 과거 기록을 채운다. 프라이빗 DB의 outbox는 성공 시 `PUBLISHED`, 일시적 오류 시 재시도, 영구 오류 또는 재시도 한도 초과 시 `FAILED`와 알람으로 관리한다.
+SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 처리해 상한 검사가 경합하지 않게 함), `MessageDeduplicationId = eventId`로 보낸다. 개인정보는 넣지 않으며, Sync는 모르는 필드를 무시한다.
 
-조회 Lambda는 점수·이벤트를 읽기 전에 `USER#<sub> / LINK#<publicId>` 항목이 있는지 확인해, 요청한 사용자에게 연결된 차량인지 검증한다.
+| `eventType` | 보내는 곳 | Sync 처리 | `user_event_inbox.result` |
+| --- | --- | --- | --- |
+| `USER_CREATED` | Cognito Post Confirmation 트리거 Lambda | `app_user` 생성(이미 있으면 유지) | `PROCESSED` |
+| `VEHICLE_LINK_REQUESTED` | 차량 등록 API Lambda | `app_user`가 없으면 생성, 미연결 차량 1대 선택 → 공개 ID 발급 → `vehicle_link`·outbox `VEHICLE_LINKED` 기록 | `PROCESSED`, 또는 `LINK_FAILED` + `NO_AVAILABLE_VEHICLE` / `VEHICLE_LIMIT_EXCEEDED` |
 
-현재 Infra의 DynamoDB는 `public_id` 단일 키이므로 이 모델의 `pk`/`sk` 구조, 조회 Lambda, IAM 읽기 권한은 함께 변경해야 한다. Terraform 적용이나 데이터 이전 방식은 아직 확정되지 않았다.
+차량 등록 API는 앱이 보내는 `Idempotency-Key`를 `eventId`로 쓴다. 버튼을 여러 번 눌러도 차량이 한 번만 연결된다.
+
+| 경우 | 메시지 처리 |
+| --- | --- |
+| 정상 처리(`LINK_FAILED` 포함) | DB 커밋 후 삭제 |
+| 이미 처리한 `eventId` | 삭제. 차량을 다시 고르지 않는다 |
+| 일시적 오류(DB, Vault) | 삭제하지 않음. 가시성 타임아웃 후 재시도 |
+| 형식 오류(JSON, 필수값, 버전, `eventType`, UUID) | 삭제하지 않음. `maxReceiveCount` 이후 DLQ로 이동하고 Sync는 로그·메트릭으로 알린다 |
+
+큐 설정: FIFO, 롱 폴링 20초, 가시성 타임아웃 60초, DLQ `maxReceiveCount=5`, 보존 14일.
+
+### DynamoDB — 나가는 조회 데이터 (Sync → AWS)
+
+PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 나눈다. `reportId`·`eventId`는 문자열 정렬이 숫자 순서와 같도록 20자리로 0을 채운다.
+
+| 항목 | `pk` | `sk` | outbox 이벤트 |
+| --- | --- | --- | --- |
+| 사용자–차량 연결 | `USER#<sub>` | `LINK#<publicId>` | `VEHICLE_LINKED` |
+| 차량 최신 점수 | `VEHICLE#<publicId>` | `SCORE#LATEST` | 점수 리포트 |
+| 날짜별 리포트 이력 | `VEHICLE#<publicId>` | `REPORT#<reportDate>#<reportId>` | 점수 리포트 |
+| 개별 운전 이벤트 | `VEHICLE#<publicId>` | `EVENT#<startedAt>#<eventId>` (미확정) | `TRIP_EVENTS_RECORDED` |
+
+**사용자–차량 연결**
+
+```json
+{ "sub": "3f1c9a2e-…", "publicId": "3q2-7w8K…", "linkedAt": "2026-12-09T10:00:00.000Z", "version": 1 }
+```
+
+`sub`·`linkedAt`·`version`은 `vehicle_link`, `publicId`는 `vehicle_public_id`에서 온다. 저장된 `version`보다 클 때만 덮어쓴다. 조회 Lambda는 점수·이벤트를 읽기 전에 이 항목이 있는지 확인해, 요청한 사용자에게 연결된 차량인지 검증한다.
+
+**차량 최신 점수**
+
+```json
+{
+  "reportId": 123,
+  "publicId": "3q2-7w8K…",
+  "reportDate": "2026-12-09",
+  "score": 82.4,
+  "penalty": 17.6,
+  "scoreChange": 1.2,
+  "today":  { "distanceKm": 42.5,  "overspeedKm": 1.2, "accel": 3,  "brake": 2,  "turn": 1 },
+  "window": { "distanceKm": 612.3, "overspeedKm": 8.4, "accel": 31, "brake": 20, "turn": 12 }
+}
+```
+
+| 필드 | 출처 `vehicle_score_report` | 규칙 |
+| --- | --- | --- |
+| `reportId` | `id` | 저장된 `reportId`보다 클 때만 덮어써 오래된 리포트가 최신 점수를 덮지 못하게 한다 |
+| `reportDate` | `report_date` | 리포트 생성일(KST). 주행일과 다를 수 있다 |
+| `score`, `penalty` | `score`, `penalty` | 닫힌 구간이 없으면 `null`(미산출). DB 값 그대로 |
+| `scoreChange` | `score_change` | 상승 양수, 하락 음수, 동일 0, 비교 불가 `null` |
+| `*.distanceKm` | `*_distance_m` ÷ 1000 | 소수 첫째 자리 반올림 |
+| `*.overspeedKm` | `*_overspeed_km` | 소수 첫째 자리 반올림 |
+| `*.accel` / `brake` / `turn` | `*_accel_count` / `*_brake_count` / `*_turn_count` | `today`는 이번 리포트에 새로 포함된 trip 합계, `window`는 점수 반영 범위 합계 |
+
+보내지 않는 값: `recentScores`, `window_segment_count`, 가명 VIN.
+
+**날짜별 리포트 이력**은 최신 점수에서 `penalty`·`scoreChange`를 뺀 `reportId`, `publicId`, `reportDate`, `score`, `today`, `window`이다. 같은 키가 없을 때만 쓴다. 날짜별 점수 추이는 이 항목들의 `reportDate`·`score`로 만든다.
+
+**개별 운전 이벤트**(초안, 조회 조건과 함께 확정)
+
+```json
+{ "eventId": 98765, "publicId": "3q2-7w8K…", "type": "OVERSPEED", "startedAt": "2026-12-09T09:12:03.000Z", "endedAt": "2026-12-09T09:12:41.000Z", "overspeedKm": 0.6 }
+```
+
+`driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. 같은 키가 없을 때만 쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
+
+연결 전 리포트·이벤트는 발행하지 않고(`SKIPPED`), 첫 연결 시 과거 기록을 채운다. outbox는 성공 시 `PUBLISHED`, 일시적 오류 시 재시도, 영구 오류나 재시도 한도 초과 시 `FAILED`와 알람으로 관리한다.
+
+현재 Infra의 DynamoDB는 `public_id` 단일 키이므로 이 모델의 `pk`/`sk` 구조, 조회 Lambda, IAM 읽기 권한은 함께 변경해야 한다. `user-events.fifo`·DLQ, 가입 트리거 Lambda, 차량 등록 API도 Infra에 아직 없다.
 
 ## 운영과 검증 목표
 
