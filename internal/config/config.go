@@ -27,15 +27,6 @@ const (
 	envDBUser     = "SYNC_DB_USER"
 	envDBPassword = "SYNC_DB_PASSWORD"
 
-	// ConfigMap. Vault는 정적 비밀값 없이 파드 ServiceAccount 토큰으로 로그인한다.
-	envVaultAddr         = "VAULT_ADDR"
-	envVaultCACert       = "VAULT_CACERT"
-	envVaultAuthMount    = "VAULT_K8S_AUTH_MOUNT"
-	envVaultRole         = "VAULT_K8S_ROLE"
-	envVaultTokenFile    = "VAULT_K8S_TOKEN_FILE"
-	envVaultTransitMount = "VAULT_TRANSIT_MOUNT"
-	envVaultTransitKey   = "VAULT_TRANSIT_KEY"
-
 	// ConfigMap
 	envAWSRegion          = "AWS_REGION"
 	envSQSEndpoint        = "AWS_ENDPOINT_URL_SQS"
@@ -62,12 +53,6 @@ const (
 	defaultStatsInterval   = 30 * time.Second
 	defaultHeartbeat       = time.Minute
 	defaultReconcile       = time.Hour
-
-	defaultVaultAuthMount    = "kubernetes"
-	defaultVaultRole         = "dangubi-sync"
-	defaultVaultTokenFile    = "/var/run/secrets/vault/token"
-	defaultVaultTransitMount = "transit"
-	defaultVaultTransitKey   = "vehicle-public-id"
 )
 
 // Config는 Sync 프로세스 설정이다.
@@ -78,7 +63,6 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	LogLevel        slog.Level
 	DB              DB
-	Vault           Vault
 	AWS             AWS
 	// UserEventsQueueURL은 user-events.fifo 큐 주소다.
 	UserEventsQueueURL string
@@ -123,24 +107,6 @@ type DB struct {
 	MaxConns int32
 }
 
-// Vault는 Vault 접속과 Kubernetes 인증, Transit 설정이다.
-type Vault struct {
-	// Addr는 Vault 주소다. https만 받는다. 예: https://172.16.20.30:8200
-	Addr string
-	// CACertFile은 Vault 서버 인증서를 검증할 CA 파일 경로다. 비어 있으면 시스템 루트 인증서를 쓴다.
-	CACertFile string
-	// AuthMount는 Kubernetes 인증 마운트 경로다.
-	AuthMount string
-	// Role은 Vault Kubernetes 인증 역할 이름이다.
-	Role string
-	// TokenFile은 projected volume으로 마운트한 ServiceAccount 토큰(audience: vault) 경로다.
-	TokenFile string
-	// TransitMount는 Transit 엔진 마운트 경로다.
-	TransitMount string
-	// TransitKey는 공개 ID HMAC에 쓸 Transit 키 이름이다.
-	TransitKey string
-}
-
 // Secret은 로그·오류·fmt 출력에 값이 드러나지 않는 문자열이다. 실제 값은 Reveal로만 꺼낸다.
 type Secret string
 
@@ -165,13 +131,6 @@ func Load(getenv func(string) string) (Config, error) {
 		StatsInterval:      defaultStatsInterval,
 		HeartbeatInterval:  defaultHeartbeat,
 		ReconcileInterval:  defaultReconcile,
-		Vault: Vault{
-			AuthMount:    defaultVaultAuthMount,
-			Role:         defaultVaultRole,
-			TokenFile:    defaultVaultTokenFile,
-			TransitMount: defaultVaultTransitMount,
-			TransitKey:   defaultVaultTransitKey,
-		},
 	}
 	var errs []error
 	get := func(k string) string { return strings.TrimSpace(getenv(k)) }
@@ -221,26 +180,6 @@ func Load(getenv func(string) string) (Config, error) {
 	// 비밀번호는 앞뒤 공백도 값일 수 있으므로 자르지 않는다.
 	if cfg.DB.Password = Secret(getenv(envDBPassword)); cfg.DB.Password == "" {
 		errs = append(errs, fmt.Errorf("%s: required (Vault secret)", envDBPassword))
-	}
-
-	if v := get(envVaultAddr); v == "" {
-		errs = append(errs, fmt.Errorf("%s: required", envVaultAddr))
-	} else if u, err := url.Parse(v); err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
-		errs = append(errs, fmt.Errorf("%s: must be an https URL without credentials", envVaultAddr))
-	} else {
-		cfg.Vault.Addr = v
-	}
-	cfg.Vault.CACertFile = get(envVaultCACert)
-	for env, dst := range map[string]*string{
-		envVaultAuthMount:    &cfg.Vault.AuthMount,
-		envVaultRole:         &cfg.Vault.Role,
-		envVaultTokenFile:    &cfg.Vault.TokenFile,
-		envVaultTransitMount: &cfg.Vault.TransitMount,
-		envVaultTransitKey:   &cfg.Vault.TransitKey,
-	} {
-		if v := get(env); v != "" {
-			*dst = v
-		}
 	}
 
 	if cfg.AWS.Region = get(envAWSRegion); cfg.AWS.Region == "" {

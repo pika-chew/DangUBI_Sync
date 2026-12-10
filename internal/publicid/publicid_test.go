@@ -1,29 +1,41 @@
 package publicid
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
+	"errors"
 	"regexp"
 	"testing"
 )
 
-func TestEncode_SHA256_결과는_URL에_안전한_43자다(t *testing.T) {
-	sum := sha256.Sum256([]byte("VIN-PSEUDO-0042"))
-	// 0xfb 0xff 바이트가 섞여야 표준 base64에서 +와 /가 나온다.
-	mac := append([]byte{0xfb, 0xff, 0xfe}, sum[3:]...)
-
-	got := Encode(mac)
-	if len(got) != 43 {
-		t.Errorf("len = %d, want 43", len(got))
+func TestNewValue_URL에_안전한_43자이고_매번_다르다(t *testing.T) {
+	s := NewService()
+	seen := map[string]bool{}
+	for range 100 {
+		v, err := s.newValue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(v) != 43 || !regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString(v) {
+			t.Fatalf("value = %q", v)
+		}
+		if seen[v] {
+			t.Fatalf("duplicate value %q", v)
+		}
+		seen[v] = true
 	}
-	if !regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString(got) {
-		t.Errorf("not url-safe: %s", got)
+}
+
+func TestNewValue_난수를_읽지_못하면_오류다(t *testing.T) {
+	s := NewService()
+	s.random = bytes.NewReader(make([]byte, 10)) // 32바이트보다 짧다
+	if _, err := s.newValue(); err == nil {
+		t.Fatal("expected error")
 	}
 }
 
 func TestIssue_빈_vehicle_id는_거부한다(t *testing.T) {
-	s := NewService(nil)
-	if _, err := s.Issue(context.Background(), nil, ""); err == nil {
-		t.Fatal("expected error")
+	if _, err := NewService().Issue(context.Background(), nil, ""); err == nil || errors.Is(err, ErrCollision) {
+		t.Fatalf("err = %v", err)
 	}
 }

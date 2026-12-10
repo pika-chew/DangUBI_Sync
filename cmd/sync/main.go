@@ -27,7 +27,6 @@ import (
 	"github.com/pika-chew/DangUBI_Sync/internal/reconcile"
 	"github.com/pika-chew/DangUBI_Sync/internal/stats"
 	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
-	"github.com/pika-chew/DangUBI_Sync/internal/vault"
 	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
 )
 
@@ -48,7 +47,7 @@ func main() {
 }
 
 // runAdmin은 시연 준비용 관리 명령을 실행한다. 헬스 서버와 SQS 컨슈머는 띄우지 않고
-// 파드에 주입된 DB 계정과 Vault 로그인만 쓴다. 감사 로그는 logOut(표준 오류)에 JSON으로 남긴다.
+// 파드에 주입된 DB 계정만 쓴다. 감사 로그는 logOut(표준 오류)에 JSON으로 남긴다.
 func runAdmin(ctx context.Context, args []string, getenv func(string) string, out, logOut io.Writer) error {
 	cmd, err := admin.Parse(args)
 	if err != nil {
@@ -69,12 +68,7 @@ func runAdmin(ctx context.Context, args []string, getenv func(string) string, ou
 	}
 	defer pool.Close()
 
-	vaultClient, err := vault.New(cfg.Vault)
-	if err != nil {
-		return fmt.Errorf("vault: %w", err)
-	}
-
-	linker := vehiclelink.NewLinker(publicid.NewService(vaultClient), cfg.MaxVehiclesPerUser)
+	linker := vehiclelink.NewLinker(publicid.NewService(), cfg.MaxVehiclesPerUser)
 	r := &admin.Runner{
 		DB:     pool,
 		Linker: linker,
@@ -107,13 +101,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer) erro
 	}
 	defer pool.Close()
 
-	// Vault에도 이 시점에는 접속하지 않는다. CA 파일 같은 설정 오류만 시작할 때 잡는다.
-	// Vault는 차량 연결 때만 쓰므로 /readyz에 넣지 않는다. Vault가 내려가도 outbox 발행은 계속된다.
-	vaultClient, err := vault.New(cfg.Vault)
-	if err != nil {
-		return fmt.Errorf("vault: %w", err)
-	}
-	linker := vehiclelink.NewLinker(publicid.NewService(vaultClient), cfg.MaxVehiclesPerUser)
+	linker := vehiclelink.NewLinker(publicid.NewService(), cfg.MaxVehiclesPerUser)
 
 	consumer := userevent.NewConsumer(
 		awsclient.SQS(cfg.AWS), cfg.UserEventsQueueURL,

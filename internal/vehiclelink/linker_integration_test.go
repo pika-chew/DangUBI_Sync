@@ -4,7 +4,6 @@ package vehiclelink_test
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,15 +26,11 @@ const (
 	userB = "8a2d4c6e-1f3b-4a5c-9e7d-0b2f4d6a8c1e"
 )
 
-// fakeHMAC는 Vault 대신 입력의 SHA-256을 키 버전 1로 돌려준다.
-type fakeHMAC struct{ err error }
+// failingIssuer는 공개 ID 발급이 실패하는 경우를 흉내 낸다.
+type failingIssuer struct{}
 
-func (f fakeHMAC) HMAC(_ context.Context, input []byte) (int, []byte, error) {
-	if f.err != nil {
-		return 0, nil, f.err
-	}
-	sum := sha256.Sum256(input)
-	return 1, sum[:], nil
+func (failingIssuer) Issue(context.Context, publicid.Querier, string) (publicid.PublicID, error) {
+	return publicid.PublicID{}, errors.New("issue failed")
 }
 
 func newPool(t *testing.T) *pgxpool.Pool {
@@ -63,8 +58,8 @@ func seedTrips(t *testing.T, pool *pgxpool.Pool, trips map[string]int) {
 	}
 }
 
-func newLinker(max int, h publicid.HMACer) *vehiclelink.Linker {
-	return vehiclelink.NewLinker(publicid.NewService(h), max)
+func newLinker(max int) *vehiclelink.Linker {
+	return vehiclelink.NewLinker(publicid.NewService(), max)
 }
 
 // inTx는 fn을 트랜잭션 하나에서 실행하고 커밋한다.
@@ -107,7 +102,7 @@ func count(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) int {
 func TestLinkAuto_주행기록이_많은_미연결_차량부터_연결한다(t *testing.T) {
 	pool := newPool(t)
 	seedTrips(t, pool, map[string]int{"VIN-A": 1, "VIN-B": 5, "VIN-C": 3, "VIN-D": 3})
-	l := newLinker(10, fakeHMAC{})
+	l := newLinker(10)
 
 	var got []string
 	for i := 0; i < 4; i++ {
@@ -122,7 +117,7 @@ func TestLinkAuto_주행기록이_많은_미연결_차량부터_연결한다(t *
 func TestLinkAuto_연결은_공개ID_vehicle_link_outbox를_함께_기록하고_payload에_VIN이_없다(t *testing.T) {
 	pool := newPool(t)
 	seedTrips(t, pool, map[string]int{"VIN-A": 1})
-	l := newLinker(3, fakeHMAC{})
+	l := newLinker(3)
 
 	res := linkAuto(t, pool, l, userA)
 	if !res.Linked() || res.VehicleID != "VIN-A" || len(res.PublicID.Value) != 43 {
@@ -173,7 +168,7 @@ func TestLinkAuto_가입_이벤트보다_먼저_와도_사용자를_만들고_�
 	pool := newPool(t)
 	seedTrips(t, pool, map[string]int{"VIN-A": 1})
 
-	if res := linkAuto(t, pool, newLinker(3, fakeHMAC{}), userA); !res.Linked() {
+	if res := linkAuto(t, pool, newLinker(3), userA); !res.Linked() {
 		t.Fatalf("result = %+v", res)
 	}
 	if n := count(t, pool, `SELECT count(*) FROM app_user WHERE sub = $1`, userA); n != 1 {
@@ -184,7 +179,7 @@ func TestLinkAuto_가입_이벤트보다_먼저_와도_사용자를_만들고_�
 func TestLinkAuto_남은_차량이_없으면_NO_AVAILABLE_VEHICLE이고_아무것도_기록하지_않는다(t *testing.T) {
 	pool := newPool(t)
 	seedTrips(t, pool, map[string]int{"VIN-A": 1})
-	l := newLinker(3, fakeHMAC{})
+	l := newLinker(3)
 	linkAuto(t, pool, l, userA)
 
 	res := linkAuto(t, pool, l, userB)
@@ -202,7 +197,7 @@ func TestLinkAuto_남은_차량이_없으면_NO_AVAILABLE_VEHICLE이고_아무�
 func TestLinkAuto_상한에_닿으면_VEHICLE_LIMIT_EXCEEDED다(t *testing.T) {
 	pool := newPool(t)
 	seedTrips(t, pool, map[string]int{"VIN-A": 1, "VIN-B": 1, "VIN-C": 1, "VIN-D": 1})
-	l := newLinker(3, fakeHMAC{})
+	l := newLinker(3)
 
 	for i := 0; i < 3; i++ {
 		if res := linkAuto(t, pool, l, userA); !res.Linked() {
@@ -218,10 +213,10 @@ func TestLinkAuto_상한에_닿으면_VEHICLE_LIMIT_EXCEEDED다(t *testing.T) {
 	}
 }
 
-func TestLinkAuto_Vault_오류면_오류를_돌려주고_롤백하면_아무것도_남지_않는다(t *testing.T) {
+func TestLinkAuto_공개ID_발급이_실패하면_오류를_돌려주고_롤백하면_아무것도_남지_않는다(t *testing.T) {
 	pool := newPool(t)
 	seedTrips(t, pool, map[string]int{"VIN-A": 1})
-	l := newLinker(3, fakeHMAC{err: errors.New("vault down")})
+	l := vehiclelink.NewLinker(failingIssuer{}, 3)
 
 	_, err := inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) { return l.LinkAuto(context.Background(), tx, userA) })
 	if err == nil {
@@ -241,7 +236,7 @@ func TestLinkAuto_여러_사용자가_동시에_요청해도_같은_차량을_�
 		trips[fmt.Sprintf("VIN-%02d", i)] = 1
 	}
 	seedTrips(t, pool, trips)
-	l := newLinker(3, fakeHMAC{})
+	l := newLinker(3)
 
 	subs := []string{
 		"00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002",
@@ -278,7 +273,7 @@ func TestLinkAuto_같은_사용자의_동시_요청도_상한을_넘지_않는�
 		trips[fmt.Sprintf("VIN-%02d", i)] = 1
 	}
 	seedTrips(t, pool, trips)
-	l := newLinker(3, fakeHMAC{})
+	l := newLinker(3)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -298,7 +293,7 @@ func TestLinkAuto_같은_사용자의_동시_요청도_상한을_넘지_않는�
 func TestLinkVehicle_지정한_차량을_연결하고_규칙은_자동_연결과_같다(t *testing.T) {
 	pool := newPool(t)
 	seedTrips(t, pool, map[string]int{"VIN-A": 9, "VIN-B": 1})
-	l := newLinker(3, fakeHMAC{})
+	l := newLinker(3)
 	link := func(sub, vin string) vehiclelink.Result {
 		res, err := inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) {
 			return l.LinkVehicle(context.Background(), tx, sub, vin)

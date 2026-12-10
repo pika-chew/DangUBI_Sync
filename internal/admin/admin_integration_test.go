@@ -5,7 +5,6 @@ package admin_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"log/slog"
 	"strings"
 	"testing"
@@ -24,13 +23,6 @@ const (
 	userA = "3f1c9a2e-5b7d-4e8f-a1c2-6d9e0f1a2b3c"
 	userB = "8a2d4c6e-1f3b-4a5c-9e7d-0b2f4d6a8c1e"
 )
-
-type fakeHMAC struct{}
-
-func (fakeHMAC) HMAC(_ context.Context, input []byte) (int, []byte, error) {
-	sum := sha256.Sum256(input)
-	return 1, sum[:], nil
-}
 
 type env struct {
 	pool *pgxpool.Pool
@@ -56,7 +48,7 @@ func newEnv(t *testing.T, trips map[string]int) *env {
 		}
 	}
 	e := &env{pool: pool, out: &bytes.Buffer{}, logs: &bytes.Buffer{}}
-	linker := vehiclelink.NewLinker(publicid.NewService(fakeHMAC{}), 3)
+	linker := vehiclelink.NewLinker(publicid.NewService(), 3)
 	e.r = &admin.Runner{
 		DB:     pool,
 		Linker: linker,

@@ -1,6 +1,6 @@
 # DangUBI Sync
 
-프라이빗 Kubernetes에서 상시 실행할 `dangubi-sync`의 설계 기록이다. **현재 이 저장소에는 서비스 코드가 없으며, 아래 내용은 구현 전 합의한 데이터 계약과 작업 범위다.** 아직 선택하지 않은 항목은 마지막 절에 따로 적었다.
+프라이빗 Kubernetes에서 상시 실행할 `dangubi-sync`의 설계 기록이다. 아래 데이터 계약이 구현의 기준이며, 계약이 바뀌면 코드와 함께 고친다. 아직 선택하지 않은 항목은 마지막 절에 따로 적었다.
 
 ## 서비스와 역할
 
@@ -16,7 +16,7 @@ AWS와의 통신은 프라이빗 Pod가 시작하는 아웃바운드 HTTPS + Sig
 ## 식별자와 데이터 경계
 
 - 프라이빗 DB의 차량 식별자는 가명 VIN(`vehicle_id`)이다. AWS의 기존 raw 데이터에는 이 가명 VIN이 이미 존재한다.
-- **고객 조회용 DynamoDB와 API 응답에는 가명 VIN을 넣지 않는다.** Sync가 차량 연결 시 Vault Transit `transit/hmac/vehicle-public-id`로 공개 ID를 만들고 `vehicle_public_id`에 저장한다. 공개 ID는 HMAC-SHA256 결과를 URL에 안전한 base64(패딩 없음)로 바꾼 43자 문자열이며, Vault 응답의 키 버전을 `key_version`에 함께 저장한다. 저장된 공개 ID는 HMAC 키 교체 후에도 재사용한다.
+- **고객 조회용 DynamoDB와 API 응답에는 가명 VIN을 넣지 않는다.** Sync가 차량 연결 시 공개 ID를 만들어 `vehicle_public_id`에 저장한다. 공개 ID는 암호학적 난수 32바이트를 URL에 안전한 base64(패딩 없음)로 바꾼 43자 문자열로, VIN과 아무 관계가 없어 공개 ID에서 VIN을 알아낼 수 없다. 대응 관계는 `vehicle_public_id` 테이블이 정본이며, 한 번 저장한 공개 ID는 바꾸지 않고 이후에는 항상 DB에서 읽는다. 이 테이블은 다시 만들 수 없으므로 PostgreSQL 백업으로 지킨다.
 - 프라이빗 DB에 `sub ↔ vehicle_id ↔ public_id` 대응이 남고, 조회 모델에는 `sub ↔ publicId`와 `publicId ↔ 조회 데이터`만 남는다. raw 데이터와 고객 조회 데이터의 접근 권한은 별도로 관리한다.
 - 차량은 평생 한 사용자에게만 연결된다. `vehicle_link.vehicle_id`의 전체 UNIQUE 제약으로 재배정을 막는다.
 - 차량 첫 연결 시 이미 만들어진 점수 리포트와 개별 이벤트 기록도 조회 모델로 채운다.
@@ -57,7 +57,7 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | --- | --- | --- |
 | `vehicle_id` | `VARCHAR(64)` | PK, 가명 VIN |
 | `public_id` | `VARCHAR(255)` | NOT NULL, UNIQUE, 공개 ID |
-| `key_version` | `INT` | NOT NULL, 생성 시 HMAC 키 버전 |
+| `key_version` | `INT` | NOT NULL. 난수 발급은 `0`. 스키마 호환을 위해 남긴 컬럼 |
 | `created_at` | `TIMESTAMP(3)` | NOT NULL |
 
 ### `vehicle_link` — 사용자–차량 연결
@@ -165,7 +165,7 @@ SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 
 | --- | --- |
 | 정상 처리(`LINK_FAILED` 포함) | DB 커밋 후 삭제 |
 | 이미 처리한 `eventId` | 삭제. 차량을 다시 고르지 않는다 |
-| 일시적 오류(DB, Vault) | 삭제하지 않음. 가시성 타임아웃 후 재시도 |
+| 일시적 오류(DB) | 삭제하지 않음. 가시성 타임아웃 후 재시도 |
 | 형식 오류(JSON, 필수값, 버전, `eventType`, UUID) | 삭제하지 않음. `maxReceiveCount` 이후 DLQ로 이동하고 Sync는 로그·메트릭으로 알린다 |
 
 큐 설정: FIFO, 롱 폴링 20초, 가시성 타임아웃 60초, DLQ `maxReceiveCount=5`, 보존 14일. Sync는 한 번에 메시지 하나만 받아 처리(최대 30초)와 삭제가 항상 가시성 타임아웃 안에 끝나게 한다. 같은 사용자 메시지의 순서는 FIFO 큐가 지킨다.
@@ -294,13 +294,6 @@ WHERE event_type = 'VEHICLE_LINKED';
 | `HTTP_ADDR` | ConfigMap | | `:8080` | 헬스·메트릭 서버 주소 |
 | `SHUTDOWN_TIMEOUT` | ConfigMap | | `10s` | 종료 신호 후 최대 대기 시간 |
 | `LOG_LEVEL` | ConfigMap | | `info` | `debug` / `info` / `warn` / `error` |
-| `VAULT_ADDR` | ConfigMap | O | | Vault 주소, https만 허용. 예: `https://172.16.20.30:8200` |
-| `VAULT_CACERT` | ConfigMap | | 시스템 루트 | Vault 서버 인증서를 검증할 CA 파일 경로. Vault CA(공개 인증서)를 ConfigMap으로 마운트한다 |
-| `VAULT_K8S_AUTH_MOUNT` | ConfigMap | | `kubernetes` | Vault Kubernetes 인증 마운트 |
-| `VAULT_K8S_ROLE` | ConfigMap | | `dangubi-sync` | Vault Kubernetes 인증 역할 |
-| `VAULT_K8S_TOKEN_FILE` | 파드 볼륨 | | `/var/run/secrets/vault/token` | `audience: vault`로 발급한 projected ServiceAccount 토큰 |
-| `VAULT_TRANSIT_MOUNT` | ConfigMap | | `transit` | Transit 엔진 마운트 |
-| `VAULT_TRANSIT_KEY` | ConfigMap | | `vehicle-public-id` | 공개 ID HMAC 키 |
 | `SYNC_USER_EVENTS_QUEUE_URL` | ConfigMap | O | | `user-events.fifo` 큐 URL(`.fifo`로 끝나야 함) |
 | `SYNC_MAX_VEHICLES_PER_USER` | ConfigMap | | `3` | 사용자당 연결 차량 상한 |
 | `AWS_REGION` | ConfigMap | O | | 예: `ap-northeast-2` |
@@ -317,17 +310,10 @@ WHERE event_type = 'VEHICLE_LINKED';
 | `SYNC_COGNITO_USER_POOL_ID` | ConfigMap | | 꺼짐 | Cognito 사용자 대조 대상 풀. 비우면 대조하지 않는다 |
 | `SYNC_COGNITO_RECONCILE_INTERVAL` | ConfigMap | | `1h` | Cognito 사용자 대조 주기(최소 `1m`) |
 
-GitOps·Vault에 필요한 준비:
+GitOps·Vault에 필요한 준비(Sync는 Vault에 직접 접속하지 않는다. Vault는 ESO가 비밀값을 읽어 오는 곳이다):
 
 - **DB 계정**: Sync 전용 PostgreSQL 계정을 만들고 Vault `ubi/sync/postgresql`(`username`, `password`)에 둔다. 권한은 점수·이벤트·`trip`·`outbox` 읽기, `outbox` 상태·재시도 컬럼 갱신, Sync 전용 테이블 4개 읽기·쓰기만 준다. 삭제·DDL 권한은 주지 않는다.
 - **AWS 액세스 키**: Sync 전용 IAM 사용자의 키를 Vault `ubi/sync/aws`(`access_key_id`, `secret_access_key`)에 둔다. Sync는 SDK 기본 자격 증명 체인을 쓰지 않고 이 키만 쓴다. 필요한 권한은 `user-events.fifo`의 `sqs:ReceiveMessage`, `sqs:DeleteMessage`와 조회 모델 테이블의 `dynamodb:PutItem`, `dynamodb:BatchWriteItem`, heartbeat를 켤 때 `cloudwatch:PutMetricData`(조건 `cloudwatch:namespace` = 설정한 네임스페이스), 사용자 대조를 켤 때 해당 사용자 풀의 `cognito-idp:ListUsers`이다.
-- **Vault 로그인**: Sync는 정적 Vault 토큰 없이 파드 ServiceAccount로 로그인한다. ESO와 같은 방식이다.
-  - ServiceAccount `dangubi-sync`와, 그 토큰을 `audience: vault`로 `VAULT_K8S_TOKEN_FILE`에 마운트하는 projected volume
-  - Vault 역할 `auth/kubernetes/role/dangubi-sync`: `bound_service_account_names=dangubi-sync`, `bound_service_account_namespaces=dangubi`, `audience=vault`, 정책 `dangubi-sync-transit`
-  - Vault 정책 `dangubi-sync-transit`: `path "transit/hmac/vehicle-public-id/*" { capabilities = ["update"] }`만 허용한다. 키 읽기·내보내기·교체는 허용하지 않는다. Sync는 알고리즘을 고정한 경로(`.../sha2-256`)로 호출한다.
-  - Transit 키 `vehicle-public-id`(내보내기 불가)
-
-Vault 토큰은 메모리에만 두고 수명의 75%가 지나면 다시 로그인한다. 로그인할 때마다 토큰 파일을 다시 읽어 kubelet이 교체한 토큰을 쓴다. Vault는 차량 연결에만 쓰므로 `/readyz`에 넣지 않는다.
 
 운영 지표: Sync는 `SYNC_STATS_INTERVAL`마다 DB를 한 번 조회해 아래 게이지를 갱신한다(스크레이프마다 조회하지 않는다).
 
@@ -349,7 +335,7 @@ HTTP 엔드포인트: `/healthz`는 프로세스가 응답하면 200(liveness), 
 
 ## 시연 준비용 관리 명령
 
-개발자가 특정 차량을 특정 사용자에게 미리 연결할 때 쓴다. Sync 파드 안에서 실행하며, 파드에 주입된 DB 계정과 Vault 로그인을 그대로 쓴다. 헬스 서버와 SQS 컨슈머는 띄우지 않는다.
+개발자가 특정 차량을 특정 사용자에게 미리 연결할 때 쓴다. Sync 파드 안에서 실행하며, 파드에 주입된 DB 계정을 그대로 쓴다. 헬스 서버와 SQS 컨슈머는 띄우지 않는다.
 
 ```sh
 kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin candidates [--limit N]
@@ -358,7 +344,7 @@ kubectl exec -n dangubi deploy/dangubi-sync -- /dangubi-sync admin link --sub <s
 ```
 
 - `candidates`: 연결되지 않은 차량과 trip 수, 마지막 trip 시각. 자동 배정은 이 목록의 위에서부터 고른다.
-- `links`: 사용자에게 연결된 차량(가명 VIN, 공개 ID, 키 버전, 연결 시각).
+- `links`: 사용자에게 연결된 차량(가명 VIN, 공개 ID, key_version, 연결 시각).
 - `link`: 지정한 차량을 연결한다. 자동 배정과 같은 경로라 상한, 재배정 금지, 공개 ID 발급, outbox `VEHICLE_LINKED` 기록이 똑같이 적용된다. 규칙에 걸리면 `VEHICLE_ALREADY_LINKED` / `VEHICLE_NOT_FOUND` / `VEHICLE_LIMIT_EXCEEDED`로 실패하고 아무것도 남기지 않는다. 결과는 감사 로그(표준 오류, JSON)에 남는다.
 
 **연결은 되돌릴 수 없다.** 해제 명령은 두지 않는다. 시연을 다시 하려면 새 계정을 쓴다. 출력에 가명 VIN이 나오지만 프라이빗 쪽 정보이며 AWS로 나가는 데이터에는 들어가지 않는다.
@@ -393,9 +379,10 @@ DynamoDB 통합 테스트는 테스트마다 운영과 같은 키 구조의 새 
 2. ~~**차량 후보**~~ — 결정: 자동 배정. `trip`에 주행 기록이 있는 미연결 가명 VIN 중 trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 연결한다. 시연 준비용으로 개발자가 특정 차량을 특정 사용자에게 연결하는 관리 명령을 둔다.
 3. ~~**DDL 적용 위치**~~ — 결정: CronJob 저장소에서만 관리한다. Sync 저장소에는 DDL을 두지 않고, 통합 테스트용 사본만 둔다.
 4. **개별 이벤트 조회 계약:** ~~`sk`~~ — 결정: `EVENT#<startedAt>#<eventId 20자리>`. 조회 기간, 페이지 크기는 조회 Lambda에서 정한다.
-7. ~~**반올림 방식**~~ — 결정: 지금처럼 둔다. 점수는 DB 값 그대로, 거리는 소수 첫째 자리. CronJob payload의 둘째 자리 반올림 값은 쓰지 않는다.
 5. **과속 구간 경계:** 연속 과속 microtrip 사이의 허용 간격과 `ended_at` 표시 규칙. 점수용 과속거리 합계와의 일치 여부는 반드시 검증한다.
 6. **DynamoDB 기존 테이블 전환:** 현재 `public_id` 단일 키 테이블에서 `pk`/`sk` 조회 모델로 옮기는 순서와 기존 데이터 처리.
+7. ~~**반올림 방식**~~ — 결정: 지금처럼 둔다. 점수는 DB 값 그대로, 거리는 소수 첫째 자리. CronJob payload의 둘째 자리 반올림 값은 쓰지 않는다.
+8. ~~**공개 ID 생성 방식**~~ — 결정: 암호학적 난수(32바이트, base64url 43자). 대응 관계는 `vehicle_public_id`가 정본이라 VIN에서 다시 계산할 필요가 없고, Sync가 Vault에 의존하지 않게 된다. `key_version`은 스키마를 바꾸지 않으려고 `0`으로 채운다.
 
 ## 확인한 기준 저장소
 

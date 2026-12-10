@@ -13,3 +13,7 @@ Thumbs.db
 .env.*
 !.env.example
 !.env.*.example
+
+# Go build output
+/sync
+/dangubi-sync
