@@ -71,6 +71,10 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `linked_at` | `TIMESTAMP(3)` | NOT NULL |
 | `created_at` | `TIMESTAMP(3)` | NOT NULL |
 | `updated_at` | `TIMESTAMP(3)` | NOT NULL |
+| `vehicle_model` | `TEXT` | NULL 허용, 차량 등록 요청에 입력한 차종 |
+| `plate_number` | `TEXT` | NULL 허용, 차량 등록 요청에 입력한 차량번호 |
+
+운영에서는 CronJob `555a3ba`의 `trip-schema-postgresql.sql`로 두 컬럼을 먼저 적용한 뒤 새 Sync를 배포한다.
 
 `public_id`는 `vehicle_public_id`와 `vehicle_id`로 연결하므로 이 테이블에 중복 저장하지 않는다. 사용자 한 명이 차량 여러 대를 연결할 수 있으므로 `sub`에는 UNIQUE 제약을 두지 않고, 사용자별 차량 목록 조회를 위해 `sub` 인덱스를 둔다. 차량 재배정은 `vehicle_id` UNIQUE로 계속 막는다. 사용자당 연결 차량은 설정값 `MAX_VEHICLES_PER_USER`(기본 3)까지이며, 넘는 요청은 `LINK_FAILED` / `VEHICLE_LIMIT_EXCEEDED`로 기록하고 메시지를 정상 처리한다. 탈퇴·차량 제거가 없어 연결은 되돌릴 수 없으므로, 중복 요청으로 후보 차량이 소진되지 않게 하는 장치다.
 
@@ -149,15 +153,17 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `eventType` | string | 필수, `USER_CREATED` / `VEHICLE_LINK_REQUESTED` |
 | `sub` | string | 필수, Cognito 사용자 UUID |
 | `occurredAt` | string | 필수, 요청 발생 시각. 기록·추적용 |
+| `vehicleModel` | string | `VEHICLE_LINK_REQUESTED` 선택 필드, 차종 |
+| `plateNumber` | string | `VEHICLE_LINK_REQUESTED` 선택 필드, 차량번호 |
 
-SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 처리해 상한 검사가 경합하지 않게 함), `MessageDeduplicationId = eventId`로 보낸다. 개인정보는 넣지 않으며, Sync는 모르는 필드를 무시한다.
+SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 처리해 상한 검사가 경합하지 않게 함), `MessageDeduplicationId = eventId`로 보낸다. Sync는 모르는 필드를 무시한다.
 
 | `eventType` | 보내는 곳 | Sync 처리 | `user_event_inbox.result` |
 | --- | --- | --- | --- |
 | `USER_CREATED` | Cognito Post Confirmation 트리거 Lambda | `app_user` 생성(이미 있으면 유지) | `PROCESSED` |
 | `VEHICLE_LINK_REQUESTED` | 차량 등록 API Lambda | `app_user`가 없으면 생성, 미연결 차량 1대 선택 → 공개 ID 발급 → `vehicle_link`·outbox `VEHICLE_LINKED` 기록 | `PROCESSED`, 또는 `LINK_FAILED` + `NO_AVAILABLE_VEHICLE` / `VEHICLE_LIMIT_EXCEEDED` |
 
-차량은 자동 배정한다. 후보는 `trip`에 주행 기록이 있고 아직 연결되지 않은 차량이며, trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 고른다. 연결은 트랜잭션 advisory lock으로 한 번에 하나씩 처리해 같은 차량이 두 사용자에게 가거나 상한을 넘지 않게 한다. outbox `VEHICLE_LINKED`의 `payload`는 아래 사용자–차량 연결 항목 JSON이다.
+차량은 자동 배정한다. 후보는 `trip`에 주행 기록이 있고 아직 연결되지 않은 차량이며, trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 고른다. 연결은 트랜잭션 advisory lock으로 한 번에 하나씩 처리해 같은 차량이 두 사용자에게 가거나 상한을 넘지 않게 한다. 입력한 차종과 차량번호는 연결과 같은 트랜잭션에서 저장하고, 각 필드가 없거나 빈 문자열이면 `NULL`로 저장한다. outbox `VEHICLE_LINKED`의 `payload` 필드는 `sub`, `publicId`, `linkedAt`, `version`이다.
 
 차량 등록 API는 앱이 보내는 `Idempotency-Key`를 `eventId`로 쓴다. 버튼을 여러 번 눌러도 차량이 한 번만 연결된다.
 
@@ -184,10 +190,10 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 **사용자–차량 연결**
 
 ```json
-{ "sub": "3f1c9a2e-…", "publicId": "3q2-7w8K…", "linkedAt": "2026-12-09T10:00:00.000Z", "version": 1 }
+{ "sub": "3f1c9a2e-…", "publicId": "3q2-7w8K…", "linkedAt": "2026-12-09T10:00:00.000Z", "version": 1, "vehicleModel": "아이오닉 5", "plateNumber": "12가3456" }
 ```
 
-`sub`·`linkedAt`·`version`은 `vehicle_link`, `publicId`는 `vehicle_public_id`에서 온다. 저장된 `version`보다 클 때만 덮어쓴다. 조회 Lambda는 점수·이벤트를 읽기 전에 이 항목이 있는지 확인해, 요청한 사용자에게 연결된 차량인지 검증한다.
+`sub`·`linkedAt`·`version`·`vehicleModel`·`plateNumber`는 `vehicle_link`, `publicId`는 `vehicle_public_id`에서 온다. 차종과 차량번호는 각각 PostgreSQL 값이 `NULL`이면 속성을 생략한다. 저장된 `version`보다 클 때만 덮어쓴다. 조회 Lambda는 점수·이벤트를 읽기 전에 이 항목이 있는지 확인해, 요청한 사용자에게 연결된 차량인지 검증한다.
 
 **차량 최신 점수**
 
