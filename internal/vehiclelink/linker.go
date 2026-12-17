@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -27,7 +28,11 @@ const (
 	outboxEventType     = "VEHICLE_LINKED"
 	outboxStatusPending = "PENDING"
 	initialLinkVersion  = 1
+	maxPayloadChars     = 1024
 )
+
+// ErrPayloadTooLarge는 직렬화한 VEHICLE_LINKED payload가 outbox 컬럼에 들어가지 않는 경우다.
+var ErrPayloadTooLarge = fmt.Errorf("VEHICLE_LINKED payload exceeds %d characters", maxPayloadChars)
 
 // FailureReason은 다시 시도해도 결과가 같은 연결 실패 사유다. user_event_inbox.failure_reason에 기록한다.
 type FailureReason string
@@ -55,6 +60,12 @@ type Result struct {
 // Linked는 연결에 성공했는지 알려 준다.
 func (r Result) Linked() bool { return r.Failure == "" }
 
+// Metadata는 차량 등록 요청에서 받은 VEHICLE_LINKED의 선택 필드다.
+type Metadata struct {
+	VehicleModel string `json:"vehicleModel,omitempty"`
+	PlateNumber  string `json:"plateNumber,omitempty"`
+}
+
 // Issuer는 차량의 공개 ID를 발급한다. *publicid.Service가 만족한다.
 type Issuer interface {
 	Issue(ctx context.Context, q publicid.Querier, vehicleID string) (publicid.PublicID, error)
@@ -78,9 +89,9 @@ func NewLinker(issuer Issuer, maxVehiclesPerUser int) *Linker {
 
 // LinkAuto는 연결할 차량을 자동으로 골라 sub에 연결한다.
 // 후보는 trip에 주행 기록이 있고 아직 연결되지 않은 차량이며, 주행 기록(trip 수)이 많은 차량부터 고른다.
-// 커밋은 호출한 쪽이 한다. 오류는 모두 일시적 오류로 보고 트랜잭션을 롤백하면 된다.
-func (l *Linker) LinkAuto(ctx context.Context, tx pgx.Tx, sub string) (Result, error) {
-	return l.link(ctx, tx, sub, "")
+// 커밋은 호출한 쪽이 한다. ErrPayloadTooLarge는 요청 형식 오류이며, 오류가 나면 트랜잭션을 롤백한다.
+func (l *Linker) LinkAuto(ctx context.Context, tx pgx.Tx, sub string, metadata Metadata) (Result, error) {
+	return l.link(ctx, tx, sub, "", metadata)
 }
 
 // LinkVehicle은 지정한 차량을 sub에 연결한다(시연 준비용 관리 명령).
@@ -89,10 +100,10 @@ func (l *Linker) LinkVehicle(ctx context.Context, tx pgx.Tx, sub, vehicleID stri
 	if vehicleID == "" {
 		return Result{}, errors.New("link vehicle: empty vehicle id")
 	}
-	return l.link(ctx, tx, sub, vehicleID)
+	return l.link(ctx, tx, sub, vehicleID, Metadata{})
 }
 
-func (l *Linker) link(ctx context.Context, tx pgx.Tx, sub, requestedVehicle string) (Result, error) {
+func (l *Linker) link(ctx context.Context, tx pgx.Tx, sub, requestedVehicle string, metadata Metadata) (Result, error) {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, linkLockKey); err != nil {
 		return Result{}, fmt.Errorf("link lock: %w", err)
 	}
@@ -124,6 +135,10 @@ func (l *Linker) link(ctx context.Context, tx pgx.Tx, sub, requestedVehicle stri
 	if err != nil {
 		return Result{}, fmt.Errorf("issue public id: %w", err)
 	}
+	payload, err := linkedPayload(sub, pid.Value, now, initialLinkVersion, metadata)
+	if err != nil {
+		return Result{}, err
+	}
 
 	res := Result{VehicleID: vehicleID, PublicID: pid, LinkedAt: now}
 	if err := tx.QueryRow(ctx, `
@@ -135,10 +150,6 @@ func (l *Linker) link(ctx context.Context, tx pgx.Tx, sub, requestedVehicle stri
 		return Result{}, fmt.Errorf("insert vehicle_link: %w", err)
 	}
 
-	payload, err := linkedPayload(sub, pid.Value, now, initialLinkVersion)
-	if err != nil {
-		return Result{}, err
-	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO outbox (aggregate_type, aggregate_id, event_type, payload, status, attempt_count, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, 0, $6, $6)`,
@@ -184,16 +195,27 @@ func (l *Linker) chooseVehicle(ctx context.Context, tx pgx.Tx, requested string)
 	return requested, "", nil
 }
 
-// linkedPayload는 README 계약의 사용자–차량 연결 항목이다. 가명 VIN을 넣지 않는다.
-func linkedPayload(sub, publicID string, linkedAt time.Time, version int64) (string, error) {
+// linkedPayload는 README 계약의 VEHICLE_LINKED payload를 만든다. 가명 VIN을 넣지 않는다.
+func linkedPayload(sub, publicID string, linkedAt time.Time, version int64, metadata Metadata) (string, error) {
 	b, err := json.Marshal(struct {
 		Sub      string `json:"sub"`
 		PublicID string `json:"publicId"`
 		LinkedAt string `json:"linkedAt"`
 		Version  int64  `json:"version"`
-	}{sub, publicID, linkedAt.UTC().Format("2006-01-02T15:04:05.000Z"), version})
+		Metadata
+	}{
+		Sub:      sub,
+		PublicID: publicID,
+		LinkedAt: linkedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+		Version:  version,
+		Metadata: metadata,
+	})
 	if err != nil {
 		return "", fmt.Errorf("encode outbox payload: %w", err)
+	}
+	// VARCHAR(1024)는 직렬화한 JSON의 바이트 수가 아니라 문자 수를 제한한다.
+	if utf8.RuneCount(b) > maxPayloadChars {
+		return "", ErrPayloadTooLarge
 	}
 	return string(b), nil
 }

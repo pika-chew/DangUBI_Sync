@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -185,6 +186,29 @@ func TestHandle_차량_등록_요청은_차량을_연결하고_PROCESSED로_기�
 	}
 	if n := count(t, pool, "SELECT count(*) FROM user_event_inbox WHERE result = 'PROCESSED' AND failure_reason IS NULL"); n != 1 {
 		t.Errorf("inbox PROCESSED rows = %d", n)
+	}
+}
+
+func TestHandle_outbox_한도를_넘으면_형식_오류로_롤백한다(t *testing.T) {
+	pool := newPool(t)
+	seedTrip(t, pool, "VIN-A")
+	p := newProcessor(pool)
+	ctx := context.Background()
+	legacyBody := message("evt-1", "VEHICLE_LINK_REQUESTED", sub)
+	// '<'는 outbox JSON에서 6자로 이스케이프되어 전체 한도를 넘는다.
+	body := []byte(fmt.Sprintf(`%s,"vehicleModel":%q}`, legacyBody[:len(legacyBody)-1], strings.Repeat("<", 200)))
+
+	_, _, err := p.Handle(ctx, body)
+	if !errors.Is(err, userevent.ErrMalformed) || !errors.Is(err, vehiclelink.ErrPayloadTooLarge) {
+		t.Fatalf("err = %v, want malformed oversized payload", err)
+	}
+	for _, table := range []string{"app_user", "vehicle_public_id", "vehicle_link", "outbox", "user_event_inbox"} {
+		if n := count(t, pool, "SELECT count(*) FROM "+table); n != 0 {
+			t.Errorf("%s rows = %d, want 0", table, n)
+		}
+	}
+	if _, outcome, err := p.Handle(ctx, legacyBody); err != nil || outcome != userevent.OutcomeProcessed {
+		t.Fatalf("corrected registration = %s, %v", outcome, err)
 	}
 }
 

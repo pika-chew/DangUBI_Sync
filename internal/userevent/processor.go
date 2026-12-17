@@ -33,7 +33,7 @@ const (
 
 // AutoLinker는 차량을 자동으로 골라 연결한다. *vehiclelink.Linker가 만족한다.
 type AutoLinker interface {
-	LinkAuto(ctx context.Context, tx pgx.Tx, sub string) (vehiclelink.Result, error)
+	LinkAuto(ctx context.Context, tx pgx.Tx, sub string, metadata vehiclelink.Metadata) (vehiclelink.Result, error)
 }
 
 // Beginner는 트랜잭션을 여는 DB 핸들이다. *pgxpool.Pool이 만족한다.
@@ -93,7 +93,13 @@ func (p *Processor) apply(ctx context.Context, ev Event) (Outcome, error) {
 		}
 	case TypeVehicleLinkRequested:
 		// 같은 eventId가 다시 오면 위 inbox 확인에서 걸러지므로 차량을 다시 고르지 않는다.
-		res, err := p.linker.LinkAuto(ctx, tx, ev.Sub)
+		res, err := p.linker.LinkAuto(ctx, tx, ev.Sub, vehiclelink.Metadata{
+			VehicleModel: ev.VehicleModel,
+			PlateNumber:  ev.PlateNumber,
+		})
+		if errors.Is(err, vehiclelink.ErrPayloadTooLarge) {
+			return "", fmt.Errorf("%w: %w", ErrMalformed, err)
+		}
 		if err != nil {
 			return "", fmt.Errorf("link vehicle: %w", err)
 		}
