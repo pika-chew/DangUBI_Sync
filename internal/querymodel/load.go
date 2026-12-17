@@ -21,11 +21,11 @@ type Querier interface {
 func LoadLink(ctx context.Context, q Querier, linkID int64) (Link, error) {
 	var l Link
 	err := q.QueryRow(ctx, `
-		SELECT l.id, l.sub::text, l.vehicle_id, p.public_id, l.version, l.linked_at
+		SELECT l.id, l.sub::text, l.vehicle_id, p.public_id, l.version, l.linked_at, l.vehicle_model, l.plate_number
 		FROM vehicle_link l
 		JOIN vehicle_public_id p ON p.vehicle_id = l.vehicle_id
 		WHERE l.id = $1`, linkID,
-	).Scan(&l.ID, &l.Sub, &l.VehicleID, &l.PublicID, &l.Version, &l.LinkedAt)
+	).Scan(&l.ID, &l.Sub, &l.VehicleID, &l.PublicID, &l.Version, &l.LinkedAt, &l.VehicleModel, &l.PlateNumber)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Link{}, fmt.Errorf("vehicle_link %d: %w", linkID, ErrNotFound)
 	}

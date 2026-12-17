@@ -3,11 +3,16 @@
 package publish_test
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel/ddbtest"
+	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
+	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
 )
 
 const (
@@ -15,6 +20,79 @@ const (
 	vin = "PSEUDO-VIN-0001"
 	pid = "pid-0001"
 )
+
+func TestVehicleLinkRequested_등록_정보를_PostgreSQL과_DynamoDB에_반영한다(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	const legacyVIN = "PSEUDO-VIN-0000"
+	const vehicleModel, plateNumber = "아이오닉 5", "12가3456"
+	e.trip(legacyVIN)
+	e.trip(vin)
+	e.trip(vin)
+	p := userevent.NewProcessor(e.pool, vehiclelink.NewLinker(publicid.NewService(), 3))
+	body := []byte(fmt.Sprintf(`{"version":1,"eventId":"evt-new","eventType":"VEHICLE_LINK_REQUESTED","sub":%q,"occurredAt":"2026-12-09T01:00:00Z","vehicleModel":%q,"plateNumber":%q}`,
+		sub, vehicleModel, plateNumber))
+	if _, outcome, err := p.Handle(ctx, body); err != nil || outcome != userevent.OutcomeProcessed {
+		t.Fatalf("registration = %s, %v", outcome, err)
+	}
+	if _, outcome, err := p.Handle(ctx, body); err != nil || outcome != userevent.OutcomeDuplicate {
+		t.Fatalf("duplicate registration = %s, %v", outcome, err)
+	}
+	if n := e.id(`SELECT count(*) FROM vehicle_link`); n != 1 {
+		t.Fatalf("vehicle_link rows after duplicate = %d, want 1", n)
+	}
+
+	var publicID, model, plate string
+	var outboxID int64
+	var payloadHasMetadata bool
+	if err := e.pool.QueryRow(ctx, `
+		SELECT p.public_id, l.vehicle_model, l.plate_number, o.id,
+		       o.payload::jsonb ? 'vehicleModel' OR o.payload::jsonb ? 'plateNumber'
+		FROM vehicle_link l
+		JOIN vehicle_public_id p USING (vehicle_id)
+		JOIN outbox o ON o.aggregate_id = l.id AND o.event_type = 'VEHICLE_LINKED'
+		WHERE l.sub = $1 AND l.vehicle_id = $2`, sub, vin,
+	).Scan(&publicID, &model, &plate, &outboxID, &payloadHasMetadata); err != nil {
+		t.Fatal(err)
+	}
+	if model != vehicleModel || plate != plateNumber || payloadHasMetadata {
+		t.Fatalf("PostgreSQL metadata = %q, %q; in outbox payload = %t", model, plate, payloadHasMetadata)
+	}
+
+	legacyBody := []byte(fmt.Sprintf(`{"version":1,"eventId":"evt-legacy","eventType":"VEHICLE_LINK_REQUESTED","sub":%q,"occurredAt":"2026-12-09T01:00:00Z"}`, sub))
+	if _, outcome, err := p.Handle(ctx, legacyBody); err != nil || outcome != userevent.OutcomeProcessed {
+		t.Fatalf("legacy registration = %s, %v", outcome, err)
+	}
+	var legacyPublicID string
+	var legacyModel, legacyPlate *string
+	if err := e.pool.QueryRow(ctx, `
+		SELECT p.public_id, l.vehicle_model, l.plate_number
+		FROM vehicle_link l JOIN vehicle_public_id p USING (vehicle_id)
+		WHERE l.sub = $1 AND l.vehicle_id = $2`, sub, legacyVIN,
+	).Scan(&legacyPublicID, &legacyModel, &legacyPlate); err != nil {
+		t.Fatal(err)
+	}
+	if legacyModel != nil || legacyPlate != nil {
+		t.Fatal("legacy PostgreSQL metadata should be NULL")
+	}
+
+	e.drain()
+	if st, _, lastErr := e.status(outboxID); st != "PUBLISHED" {
+		t.Fatalf("outbox status = %s (%v)", st, lastErr)
+	}
+	var item, legacyItem map[string]any
+	if !e.get("USER#"+sub, "LINK#"+publicID, &item) || item["vehicleModel"] != vehicleModel || item["plateNumber"] != plateNumber {
+		t.Fatalf("DynamoDB link item = %v", item)
+	}
+	if !e.get("USER#"+sub, "LINK#"+legacyPublicID, &legacyItem) {
+		t.Fatal("legacy DynamoDB link item missing")
+	}
+	for _, attr := range []string{"vehicleModel", "plateNumber"} {
+		if _, present := legacyItem[attr]; present {
+			t.Errorf("legacy DynamoDB link item includes %s", attr)
+		}
+	}
+}
 
 func TestVehicleLinked_연결_항목을_쓰고_과거_리포트와_이벤트를_채운다(t *testing.T) {
 	e := newEnv(t)
