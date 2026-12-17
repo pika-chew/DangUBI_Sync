@@ -3,17 +3,30 @@
 package publish_test
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/pika-chew/DangUBI_Sync/internal/admin"
+	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel/ddbtest"
+	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
+	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
 )
 
 const (
 	sub = "11111111-2222-3333-4444-555555555555"
 	vin = "PSEUDO-VIN-0001"
 	pid = "pid-0001"
+
+	vehicleModel        = "아이오닉 5"
+	plateNumber         = "12가3456"
+	requestBase         = `{"version":1,"eventId":"evt-link","eventType":"VEHICLE_LINK_REQUESTED","sub":"` + sub + `","occurredAt":"2026-12-09T01:00:00Z"`
+	requestWithMetadata = requestBase + `,"vehicleModel":"` + vehicleModel + `","plateNumber":"` + plateNumber + `"}`
 )
 
 func TestVehicleLinked_연결_항목을_쓰고_과거_리포트와_이벤트를_채운다(t *testing.T) {
@@ -87,6 +100,7 @@ func TestVehicleLinked_기록이_없는_차량도_연결_항목만_쓰고_PUBLIS
 	if got := e.keys(); len(got) != 1 || !got["USER#"+sub+" LINK#"+pid] {
 		t.Errorf("keys = %v", got)
 	}
+	assertLinkHasNoMetadata(t, e, pid)
 }
 
 func TestVehicleLinked_다시_처리해도_결과가_같다(t *testing.T) {
@@ -125,14 +139,125 @@ func TestVehicleLinked_연결_행이_없으면_재시도_없이_FAILED다(t *tes
 	}
 }
 
-func TestVehicleLinked_DynamoDB_오류면_PENDING으로_남겨_다시_시도한다(t *testing.T) {
+func TestVehicleLinked_DynamoDB_오류_뒤에도_등록_정보를_같은_차량에_발행한다(t *testing.T) {
 	e := newEnv(t)
+	ctx := context.Background()
+	e.trip(vin)
+	e.trip(vin)
+	e.trip("PSEUDO-VIN-0000")
+	p := userevent.NewProcessor(e.pool, vehiclelink.NewLinker(publicid.NewService(), 3))
+	if _, outcome, err := p.Handle(ctx, []byte(requestWithMetadata)); err != nil || outcome != userevent.OutcomeProcessed {
+		t.Fatalf("registration = %s, %v", outcome, err)
+	}
+	var id int64
+	var publicID, payload string
+	if err := e.pool.QueryRow(ctx, `
+		SELECT o.id, p.public_id, o.payload
+		FROM vehicle_link l
+		JOIN vehicle_public_id p USING (vehicle_id)
+		JOIN outbox o ON o.aggregate_id = l.id AND o.event_type = 'VEHICLE_LINKED'
+		WHERE l.sub = $1 AND l.vehicle_id = $2`, sub, vin,
+	).Scan(&id, &publicID, &payload); err != nil {
+		t.Fatal(err)
+	}
+	var metadata vehiclelink.Metadata
+	if err := json.Unmarshal([]byte(payload), &metadata); err != nil || metadata.VehicleModel != vehicleModel || metadata.PlateNumber != plateNumber {
+		t.Fatalf("outbox metadata = %+v, %v", metadata, err)
+	}
+
+	workingRelay := e.relay
 	e.relay = e.relayFor(querymodel.NewWriter(ddbtest.Client(t), "no-such-table"))
-	_, id := e.link(sub, vin, pid)
 	e.drain()
 	st, attempts, lastErr := e.status(id)
 	if st != "PENDING" || attempts != 1 || lastErr == nil {
 		t.Fatalf("status = %s attempts = %d err = %v", st, attempts, lastErr)
+	}
+	if _, outcome, err := p.Handle(ctx, []byte(requestWithMetadata)); err != nil || outcome != userevent.OutcomeDuplicate {
+		t.Fatalf("duplicate registration = %s, %v", outcome, err)
+	}
+	if n := e.id(`SELECT count(*) FROM vehicle_link`); n != 1 {
+		t.Fatalf("vehicle_link rows = %d, want 1", n)
+	}
+	if n := e.id(`SELECT count(*) FROM outbox WHERE event_type = 'VEHICLE_LINKED'`); n != 1 {
+		t.Fatalf("VEHICLE_LINKED rows = %d, want 1", n)
+	}
+
+	// DynamoDB가 복구되고 다음 재시도 시각이 지난 상황.
+	e.relay = workingRelay
+	e.exec(`UPDATE outbox SET next_attempt_at = NULL WHERE id = $1`, id)
+	e.drain()
+	if st, attempts, lastErr := e.status(id); st != "PUBLISHED" || attempts != 2 || lastErr != nil {
+		t.Fatalf("after retry: status = %s attempts = %d err = %v", st, attempts, lastErr)
+	}
+	var item querymodel.LinkItem
+	if !e.get("USER#"+sub, "LINK#"+publicID, &item) || item.VehicleModel != vehicleModel || item.PlateNumber != plateNumber {
+		t.Fatalf("DynamoDB link = %+v", item)
+	}
+}
+
+func TestVehicleLinked_기존_요청과_관리자_연결은_등록_정보를_생략한다(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		args []string
+	}{
+		{name: "기존 메시지", body: requestBase + `}`},
+		{name: "빈 문자열", body: requestBase + `,"vehicleModel":"","plateNumber":""}`},
+		{name: "admin link", args: []string{"link", "--sub", sub, "--vehicle", vin}},
+		{name: "admin request-link", args: []string{"request-link", "--sub", sub}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.trip(vin)
+			ctx := context.Background()
+			linker := vehiclelink.NewLinker(publicid.NewService(), 3)
+			p := userevent.NewProcessor(e.pool, linker)
+			if c.body != "" {
+				if _, outcome, err := p.Handle(ctx, []byte(c.body)); err != nil || outcome != userevent.OutcomeProcessed {
+					t.Fatalf("registration = %s, %v", outcome, err)
+				}
+			} else {
+				cmd, err := admin.Parse(c.args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				runner := &admin.Runner{DB: e.pool, Linker: linker, Events: p, Out: io.Discard, Logger: slog.Default()}
+				if err := runner.Run(ctx, cmd); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var publicID string
+			var hasMetadata bool
+			if err := e.pool.QueryRow(ctx, `
+				SELECT p.public_id, o.payload::jsonb ?| ARRAY['vehicleModel', 'plateNumber']
+				FROM vehicle_link l
+				JOIN vehicle_public_id p USING (vehicle_id)
+				JOIN outbox o ON o.aggregate_id = l.id AND o.event_type = 'VEHICLE_LINKED'
+				WHERE l.sub = $1 AND l.vehicle_id = $2`, sub, vin,
+			).Scan(&publicID, &hasMetadata); err != nil {
+				t.Fatal(err)
+			}
+			if hasMetadata {
+				t.Error("outbox payload includes empty metadata")
+			}
+			e.drain()
+			assertLinkHasNoMetadata(t, e, publicID)
+		})
+	}
+}
+
+func assertLinkHasNoMetadata(t *testing.T, e *env, publicID string) {
+	t.Helper()
+	var item map[string]any
+	if !e.get("USER#"+sub, "LINK#"+publicID, &item) {
+		t.Fatal("DynamoDB link item missing")
+	}
+	for _, attr := range []string{"vehicleModel", "plateNumber"} {
+		if _, present := item[attr]; present {
+			t.Errorf("DynamoDB link item includes %s", attr)
+		}
 	}
 }
 

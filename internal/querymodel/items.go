@@ -1,7 +1,7 @@
 // Package querymodel은 고객 조회용 DynamoDB 항목을 만든다. 형식은 README "메시지 계약"의 DynamoDB 절이 정본이다.
 //
-// 항목 값은 outbox payload가 아니라 PostgreSQL에서 직접 읽어 만든다. 첫 연결 때 과거 기록을 채울 때와
-// 평소 발행할 때 같은 함수를 써서 두 경로의 결과가 같게 한다. 가명 VIN은 어떤 항목에도 넣지 않는다.
+// 연결의 차종·차량번호는 outbox payload에서 읽고, 나머지 값은 PostgreSQL 원본 행에서 읽는다.
+// 과거 기록을 채울 때와 평소 발행할 때 같은 함수를 쓴다. 가명 VIN은 어떤 항목에도 넣지 않는다.
 package querymodel
 
 import (
@@ -37,12 +37,14 @@ type Counts struct {
 
 // LinkItem은 사용자–차량 연결 항목이다.
 type LinkItem struct {
-	PK       string `dynamodbav:"pk"`
-	SK       string `dynamodbav:"sk"`
-	Sub      string `dynamodbav:"sub"`
-	PublicID string `dynamodbav:"publicId"`
-	LinkedAt string `dynamodbav:"linkedAt"`
-	Version  int64  `dynamodbav:"version"`
+	PK           string `dynamodbav:"pk"`
+	SK           string `dynamodbav:"sk"`
+	Sub          string `dynamodbav:"sub"`
+	PublicID     string `dynamodbav:"publicId"`
+	LinkedAt     string `dynamodbav:"linkedAt"`
+	Version      int64  `dynamodbav:"version"`
+	VehicleModel string `dynamodbav:"vehicleModel,omitempty"`
+	PlateNumber  string `dynamodbav:"plateNumber,omitempty"`
 }
 
 // LatestScoreItem은 차량 최신 점수 항목이다. score·penalty·scoreChange는 없으면 NULL로 쓴다.

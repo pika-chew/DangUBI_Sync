@@ -20,9 +20,12 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pika-chew/DangUBI_Sync/internal/outbox"
+	"github.com/pika-chew/DangUBI_Sync/internal/publicid"
 	"github.com/pika-chew/DangUBI_Sync/internal/publish"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel/ddbtest"
+	"github.com/pika-chew/DangUBI_Sync/internal/userevent"
+	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
 )
 
 // seedHistory는 연결 전 차량의 기록(리포트 n개, trip마다 이벤트 2개)을 만들고 그 outbox 행까지 남긴다.
@@ -218,7 +221,10 @@ func TestFailure_릴레이_여러개가_동시에_돌아도_모든_행을_한번
 func TestFailure_DynamoDB를_비워도_VEHICLE_LINKED를_다시_돌리면_같은_항목으로_재구축된다(t *testing.T) {
 	e := newEnv(t)
 	e.seedHistory(vin, 3) // 연결 전 기록
-	e.link(sub, vin, pid)
+	p := userevent.NewProcessor(e.pool, vehiclelink.NewLinker(publicid.NewService(), 3))
+	if _, outcome, err := p.Handle(context.Background(), []byte(requestWithMetadata)); err != nil || outcome != userevent.OutcomeProcessed {
+		t.Fatalf("registration = %s, %v", outcome, err)
+	}
 	e.drain()
 	e.seedHistory(vin, 2) // 연결 후 기록
 	e.drain()
