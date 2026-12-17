@@ -30,18 +30,22 @@ var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 
 // Event는 검증을 마친 사용자 이벤트다.
 type Event struct {
-	ID         string
-	Type       Type
-	Sub        string
-	OccurredAt time.Time
+	ID           string
+	Type         Type
+	Sub          string
+	OccurredAt   time.Time
+	VehicleModel string
+	PlateNumber  string
 }
 
 type wireEvent struct {
-	Version    *int   `json:"version"`
-	EventID    string `json:"eventId"`
-	EventType  string `json:"eventType"`
-	Sub        string `json:"sub"`
-	OccurredAt string `json:"occurredAt"`
+	Version      *int   `json:"version"`
+	EventID      string `json:"eventId"`
+	EventType    string `json:"eventType"`
+	Sub          string `json:"sub"`
+	OccurredAt   string `json:"occurredAt"`
+	VehicleModel string `json:"vehicleModel"`
+	PlateNumber  string `json:"plateNumber"`
 }
 
 // Parse는 메시지 본문을 검증해 Event로 바꾼다. 실패하면 ErrMalformed를 감싼 오류를 돌려준다.
@@ -75,5 +79,12 @@ func Parse(body []byte) (Event, error) {
 		return Event{}, fmt.Errorf("%w: occurredAt must be RFC 3339", ErrMalformed)
 	}
 
-	return Event{ID: w.EventID, Type: t, Sub: w.Sub, OccurredAt: occurredAt.UTC()}, nil
+	return Event{
+		ID:           w.EventID,
+		Type:         t,
+		Sub:          w.Sub,
+		OccurredAt:   occurredAt.UTC(),
+		VehicleModel: w.VehicleModel,
+		PlateNumber:  w.PlateNumber,
+	}, nil
 }

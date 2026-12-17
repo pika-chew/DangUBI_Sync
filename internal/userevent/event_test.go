@@ -48,8 +48,12 @@ func TestParse_계약에_맞는_메시지를_읽는다(t *testing.T) {
 }
 
 func TestParse_차량_등록_요청도_읽는다(t *testing.T) {
-	ev, err := Parse(body(map[string]string{"eventType": `"VEHICLE_LINK_REQUESTED"`}))
-	if err != nil || ev.Type != TypeVehicleLinkRequested {
+	ev, err := Parse(body(map[string]string{
+		"eventType":    `"VEHICLE_LINK_REQUESTED"`,
+		"vehicleModel": `"아이오닉 5"`,
+		"plateNumber":  `"12가3456"`,
+	}))
+	if err != nil || ev.Type != TypeVehicleLinkRequested || ev.VehicleModel != "아이오닉 5" || ev.PlateNumber != "12가3456" {
 		t.Fatalf("Parse = %+v, %v", ev, err)
 	}
 }

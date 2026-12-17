@@ -121,6 +121,9 @@ func TestLink_지정한_차량을_연결하고_outbox와_감사_로그를_남긴
 	if n != 1 {
 		t.Errorf("pending VEHICLE_LINKED = %d, want 1", n)
 	}
+	if e.count(t, `SELECT count(*) FROM vehicle_link WHERE vehicle_id = 'VIN-B' AND vehicle_model IS NULL AND plate_number IS NULL`) != 1 {
+		t.Error("admin link metadata should be NULL")
+	}
 
 	if err := e.run(t, "links", "--sub", userA); err != nil {
 		t.Fatal(err)
@@ -235,6 +238,9 @@ func TestRequestLink_자동_배정으로_연결하고_outbox를_남긴다(t *tes
 	}
 	if e.count(t, `SELECT count(*) FROM outbox WHERE event_type = 'VEHICLE_LINKED' AND status = 'PENDING'`) != 1 {
 		t.Error("outbox row missing")
+	}
+	if e.count(t, `SELECT count(*) FROM vehicle_link WHERE vehicle_id = 'VIN-B' AND vehicle_model IS NULL AND plate_number IS NULL`) != 1 {
+		t.Error("admin request-link metadata should be NULL")
 	}
 	if !strings.Contains(e.logs.String(), `"msg":"admin user event processed"`) {
 		t.Errorf("audit log missing:\n%s", e.logs.String())
