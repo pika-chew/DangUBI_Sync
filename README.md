@@ -149,15 +149,19 @@ CronJob의 `vehicle_score_report`는 리포트마다 `score`, `penalty`, `score_
 | `eventType` | string | 필수, `USER_CREATED` / `VEHICLE_LINK_REQUESTED` |
 | `sub` | string | 필수, Cognito 사용자 UUID |
 | `occurredAt` | string | 필수, 요청 발생 시각. 기록·추적용 |
+| `vehicleModel` | string | `VEHICLE_LINK_REQUESTED` 선택 필드, 차종 |
+| `plateNumber` | string | `VEHICLE_LINK_REQUESTED` 선택 필드, 차량번호 |
 
-SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 처리해 상한 검사가 경합하지 않게 함), `MessageDeduplicationId = eventId`로 보낸다. 개인정보는 넣지 않으며, Sync는 모르는 필드를 무시한다.
+SQS 속성은 `MessageGroupId = sub`(같은 사용자의 요청을 순서대로 처리해 상한 검사가 경합하지 않게 함), `MessageDeduplicationId = eventId`로 보낸다. Sync는 모르는 필드를 무시한다.
 
 | `eventType` | 보내는 곳 | Sync 처리 | `user_event_inbox.result` |
 | --- | --- | --- | --- |
 | `USER_CREATED` | Cognito Post Confirmation 트리거 Lambda | `app_user` 생성(이미 있으면 유지) | `PROCESSED` |
 | `VEHICLE_LINK_REQUESTED` | 차량 등록 API Lambda | `app_user`가 없으면 생성, 미연결 차량 1대 선택 → 공개 ID 발급 → `vehicle_link`·outbox `VEHICLE_LINKED` 기록 | `PROCESSED`, 또는 `LINK_FAILED` + `NO_AVAILABLE_VEHICLE` / `VEHICLE_LIMIT_EXCEEDED` |
 
-차량은 자동 배정한다. 후보는 `trip`에 주행 기록이 있고 아직 연결되지 않은 차량이며, trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 고른다. 연결은 트랜잭션 advisory lock으로 한 번에 하나씩 처리해 같은 차량이 두 사용자에게 가거나 상한을 넘지 않게 한다. outbox `VEHICLE_LINKED`의 `payload`는 아래 사용자–차량 연결 항목 JSON이다.
+차량은 자동 배정한다. 후보는 `trip`에 주행 기록이 있고 아직 연결되지 않은 차량이며, trip 수가 많은 차량부터(같으면 `vehicle_id` 순) 고른다. 연결은 트랜잭션 advisory lock으로 한 번에 하나씩 처리해 같은 차량이 두 사용자에게 가거나 상한을 넘지 않게 한다.
+
+차량 연결과 같은 트랜잭션에 `VEHICLE_LINKED` outbox 행을 기록한다. `payload`에는 `sub`, `publicId`, `linkedAt`, `version`과 입력된 `vehicleModel`, `plateNumber`를 넣는다. 선택 필드가 없거나 빈 문자열이면 생략한다. 직렬화한 JSON 전체가 `VARCHAR(1024)`의 1,024자 한도를 넘으면 트랜잭션을 롤백하고 메시지를 형식 오류로 처리한다.
 
 차량 등록 API는 앱이 보내는 `Idempotency-Key`를 `eventId`로 쓴다. 버튼을 여러 번 눌러도 차량이 한 번만 연결된다.
 
@@ -184,10 +188,10 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 **사용자–차량 연결**
 
 ```json
-{ "sub": "3f1c9a2e-…", "publicId": "3q2-7w8K…", "linkedAt": "2026-12-09T10:00:00.000Z", "version": 1 }
+{ "sub": "3f1c9a2e-…", "publicId": "3q2-7w8K…", "linkedAt": "2026-12-09T10:00:00.000Z", "version": 1, "vehicleModel": "아이오닉 5", "plateNumber": "12가3456" }
 ```
 
-`sub`·`linkedAt`·`version`은 `vehicle_link`, `publicId`는 `vehicle_public_id`에서 온다. 저장된 `version`보다 클 때만 덮어쓴다. 조회 Lambda는 점수·이벤트를 읽기 전에 이 항목이 있는지 확인해, 요청한 사용자에게 연결된 차량인지 검증한다.
+`sub`·`linkedAt`·`version`은 `vehicle_link`, `publicId`는 `vehicle_public_id`에서 온다. `vehicleModel`·`plateNumber`는 `VEHICLE_LINKED`의 `outbox.payload`에서 읽고, 값이 없거나 빈 문자열이면 속성을 생략한다. 저장된 `version`보다 클 때만 덮어쓴다. 조회 Lambda는 점수·이벤트를 읽기 전에 이 항목이 있는지 확인해, 요청한 사용자에게 연결된 차량인지 검증한다.
 
 **차량 최신 점수**
 
@@ -228,7 +232,7 @@ PostgreSQL outbox를 읽어 쓴다. 한 테이블에서 `pk`/`sk`로 항목을 �
 
 `driving_event`의 `id`, `event_type`, `started_at`, `ended_at`, `overspeed_km`(OVERSPEED만)에서 온다. `sk`의 `startedAt`은 UTC 밀리초 형식(`2026-12-09T09:12:03.000Z`)이라 문자열 정렬이 시각 순서와 같고, 같은 시각이면 `eventId` 순이다. 기간 조회는 `sk BETWEEN EVENT#<시작> AND EVENT#<끝>~`처럼 범위로 한다. DB 값으로 덮어쓴다. `trip_id`, `first_microtrip_id`, microtrip 비트마스크, 가명 VIN은 보내지 않는다.
 
-항목 값은 outbox payload가 아니라 PostgreSQL에서 다시 읽어 만든다. 연결과 최신 점수는 조건부로 쓰고, 조건에 걸려 쓰지 않은 경우(이미 같거나 더 새 값이 있음)는 성공으로 본다. 리포트 이력과 개별 이벤트는 25개씩 묶어(`BatchWriteItem`) 덮어쓴다. 키마다 값이 DB 행 하나로 정해지므로, 같은 outbox 행을 여러 번 처리해도, DynamoDB를 비우고 다시 채워도 결과가 같다. DynamoDB가 처리하지 못하고 돌려준 항목(처리량 초과 등)은 잠시 뒤 다시 보낸다.
+연결 항목의 차종과 차량번호는 outbox payload에서 읽고, 나머지 값은 PostgreSQL 원본 행에서 읽는다. 연결과 최신 점수는 조건부로 쓰고, 조건에 걸려 쓰지 않은 경우(이미 같거나 더 새 값이 있음)는 성공으로 본다. 리포트 이력과 개별 이벤트는 25개씩 묶어(`BatchWriteItem`) 덮어쓴다. 키마다 값이 DB 행 하나로 정해지므로, 같은 outbox 행을 여러 번 처리해도, DynamoDB를 비우고 다시 채워도 결과가 같다. DynamoDB가 처리하지 못하고 돌려준 항목(처리량 초과 등)은 잠시 뒤 다시 보낸다.
 
 **첫 연결 때 채우기**: `VEHICLE_LINKED`를 처리할 때 연결 항목을 쓴 뒤 그 차량의 모든 리포트(이력, 그중 `reportId`가 가장 큰 것을 최신 점수로)와 모든 개별 이벤트를 쓴다. 묶어 쓰고 묶음 4개를 동시에 보내므로 기록이 수천 건인 차량도 처리 한도(60초) 안에 끝난다. 연결 전 차량의 리포트·이벤트 outbox 행은 `SKIPPED`로 넘기므로, 연결 전 기록은 이 단계에서만 나간다.
 
@@ -271,7 +275,7 @@ Sync는 `PENDING` 행을 id 순서로 하나씩 잡아(`FOR UPDATE SKIP LOCKED`)
 | 릴레이 동시 실행 | 행마다 한 번만 처리하고, 처리 순서가 섞여도 최신 점수는 `reportId`가 가장 큰 리포트다 |
 | DynamoDB 재구축 | 아래 절차로 이전과 같은 항목이 다시 만들어진다 |
 
-DynamoDB 재구축(테이블을 비웠거나 새로 만든 경우): 연결 이벤트를 다시 처리하면 연결 항목과 함께 차량별 과거 리포트·이벤트가 모두 채워진다.
+DynamoDB 테이블을 비웠거나 새로 만들었다면 연결 이벤트를 다시 처리해 연결 항목과 차량별 과거 리포트·이벤트를 채운다. 차종과 차량번호를 복원하려면 해당 값이 담긴 `VEHICLE_LINKED` outbox 행이 남아 있어야 한다.
 
 ```sql
 UPDATE outbox SET status = 'PENDING', attempt_count = 0, next_attempt_at = NULL, last_error = NULL, published_at = NULL
