@@ -83,7 +83,9 @@ func inTx(t *testing.T, pool *pgxpool.Pool, fn func(tx pgx.Tx) (vehiclelink.Resu
 
 func linkAuto(t *testing.T, pool *pgxpool.Pool, l *vehiclelink.Linker, sub string) vehiclelink.Result {
 	t.Helper()
-	res, err := inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) { return l.LinkAuto(context.Background(), tx, sub) })
+	res, err := inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) {
+		return l.LinkAuto(context.Background(), tx, sub, vehiclelink.Metadata{})
+	})
 	if err != nil {
 		t.Fatalf("LinkAuto: %v", err)
 	}
@@ -218,7 +220,9 @@ func TestLinkAuto_공개ID_발급이_실패하면_오류를_돌려주고_롤백�
 	seedTrips(t, pool, map[string]int{"VIN-A": 1})
 	l := vehiclelink.NewLinker(failingIssuer{}, 3)
 
-	_, err := inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) { return l.LinkAuto(context.Background(), tx, userA) })
+	_, err := inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) {
+		return l.LinkAuto(context.Background(), tx, userA, vehiclelink.Metadata{})
+	})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -250,7 +254,7 @@ func TestLinkAuto_여러_사용자가_동시에_요청해도_같은_차량을_�
 		go func(i int, sub string) {
 			defer wg.Done()
 			_, errs[i] = inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) {
-				return l.LinkAuto(context.Background(), tx, sub)
+				return l.LinkAuto(context.Background(), tx, sub, vehiclelink.Metadata{})
 			})
 		}(i, sub)
 	}
@@ -280,7 +284,9 @@ func TestLinkAuto_같은_사용자의_동시_요청도_상한을_넘지_않는�
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) { return l.LinkAuto(context.Background(), tx, userA) })
+			_, _ = inTx(t, pool, func(tx pgx.Tx) (vehiclelink.Result, error) {
+				return l.LinkAuto(context.Background(), tx, userA, vehiclelink.Metadata{})
+			})
 		}()
 	}
 	wg.Wait()

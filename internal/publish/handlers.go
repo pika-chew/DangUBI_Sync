@@ -6,6 +6,7 @@ package publish
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -13,6 +14,7 @@ import (
 
 	"github.com/pika-chew/DangUBI_Sync/internal/outbox"
 	"github.com/pika-chew/DangUBI_Sync/internal/querymodel"
+	"github.com/pika-chew/DangUBI_Sync/internal/vehiclelink"
 )
 
 // 이벤트 종류 (CronJob OutboxEventType).
@@ -58,7 +60,14 @@ func (h *Handlers) vehicleLinked(ctx context.Context, tx pgx.Tx, row outbox.Row)
 	if err != nil {
 		return outbox.Result{}, classify(err)
 	}
-	if err := h.store.PutLink(ctx, querymodel.NewLinkItem(link)); err != nil {
+	var metadata vehiclelink.Metadata
+	if err := json.Unmarshal([]byte(row.Payload), &metadata); err != nil {
+		return outbox.Result{}, outbox.Permanent(errors.New("invalid VEHICLE_LINKED payload"))
+	}
+	item := querymodel.NewLinkItem(link)
+	item.VehicleModel = metadata.VehicleModel
+	item.PlateNumber = metadata.PlateNumber
+	if err := h.store.PutLink(ctx, item); err != nil {
 		return outbox.Result{}, err
 	}
 	if err := h.backfill(ctx, tx, link.VehicleID, link.PublicID); err != nil {
